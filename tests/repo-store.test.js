@@ -125,17 +125,22 @@ mk.toasts = [];
     await A.flush();
     assert.equal(JSON.parse(saved.files.get('_weld-data/' + R.fileName('unsaved')).text).value.local, true);
   }
-  for (const otherEdit of [null, { remote: true }, { local: true }]) {
+  for (const [otherEdit, malformedReply] of [[null, false], [{ remote: true }, false], [{ local: true }, false], [null, true]]) {
     const saved = fakeGitHub(); let credential = 'previous', release, started;
     const writing = new Promise(r => { started = r; });
     const key = 'created-then-deleted', file = '_weld-data/' + R.fileName(key);
     const A = R.create({ config: () => ({ owner: 'o', repo: 'r', token: credential }), delay: 0, api: async (method, path, body) => {
       const response = await saved.api(method, path, body);
-      if (method === 'PUT' && path.endsWith(R.fileName(key))) { started(); await new Promise(r => { release = r; }); }
+      if (method === 'PUT' && path.endsWith(R.fileName(key))) {
+        started(); await new Promise(r => { release = r; });
+        if (malformedReply) return { status: 201, json: null };
+      }
       return response;
     } });
     await A.load(); A.set(key, { local: true }); const flushing = A.flush(); await writing;
-    A.set(key, null); credential = 'replacement'; const reloaded = A.load();
+    A.set(key, null);
+    if (!malformedReply) credential = 'replacement';
+    const reloaded = A.load();
     if (otherEdit) {
       const remote = saved.files.get(file);
       const doc = JSON.parse(remote.text);
@@ -326,6 +331,23 @@ mk.toasts = [];
     await unseenStore.flush();
     assert.equal(unseen.stats.commits.length, 0, 'a failed read cannot be mistaken for a submitted mutation');
     assert.ok(unseen.files.has(sameValuePath));
+
+    const rejected = fakeGql(); let token = 'previous', rejectMutation, startMutation;
+    const rejectionStarted = new Promise(r => { startMutation = r; });
+    const rejectedStore = R.create({ config: () => ({ owner: 'o', repo: 'r', token }), delay: 100000, api: async (method, path, body) => {
+      if (path === '/graphql' && /^mutation/.test(body.query)) {
+        startMutation(body.variables.input.fileChanges.additions[0]);
+        await new Promise(r => { rejectMutation = r; });
+        return { status: 200, json: { errors: [{ message: 'Expected branch to point to an older head' }] } };
+      }
+      return rejected.api(method, path, body);
+    } });
+    await rejectedStore.load(); rejectedStore.set('other-writer', true); const rejectedFlush = rejectedStore.flush();
+    const independent = await rejectionStarted;
+    rejected.put(independent.path, Buffer.from(independent.contents, 'base64').toString('utf8'));
+    rejectedStore.set('other-writer', null); token = 'replacement'; const reloadRejected = rejectedStore.load();
+    rejectMutation(); await rejectedFlush; await reloadRejected; await rejectedStore.flush();
+    assert.ok(rejected.files.has(independent.path), 'a definitive GraphQL rejection must not mark the matching blob as Weld’s write');
   }
   console.log('repo store tests passed');
   process.exit(0);

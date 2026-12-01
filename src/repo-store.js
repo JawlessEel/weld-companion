@@ -97,8 +97,13 @@
       try { result = await API(method, path, body); }
       catch (e) { c(); remember(); throw e; }
       const current = c(), status = result && result.status;
-      if (!status || status === 408 || status === 499 || status >= 500 || (status === 200 && !result.json) ||
-          (current !== x && status >= 200 && status < 300)) remember();
+      if (writes.length) {
+        // Keep successful replies until the caller applies them, too. A credential change can interrupt that handoff.
+        // GraphQL also returns HTTP 200 for definite refusals, which must never mark these documents as submitted.
+        const graphql = path === '/graphql';
+        const couldHaveLanded = graphql ? status === 200 && !result.json?.errors?.length : status === 200 || status === 201;
+        if (couldHaveLanded || !status || status === 408 || status === 499 || status >= 500) remember();
+      }
       if (current !== x) throw new Error('GitHub configuration changed');
       return result;
     }
@@ -232,8 +237,14 @@
           const text = docText(key, raw);
           r = await request(x, 'PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(text), sha: sha || undefined, branch: branchOf(x) }, [[key, text]]);
         }
+        checkTarget(x);
         if (r.status === 200 || r.status === 201) {
-          if (raw === null) { S.sha.delete(key); S.base.delete(key); S.names.delete(name); } else { S.sha.set(key, r.json && r.json.content && r.json.content.sha); S.base.set(key, raw); S.names.set(name, key); }
+          if (raw === null) { S.sha.delete(key); S.base.delete(key); S.names.delete(name); }
+          else {
+            const savedSha = r.json?.content?.sha;
+            if (typeof savedSha !== 'string' || !savedSha) throw new Error('GitHub did not confirm the saved blob for ' + key);
+            S.sha.set(key, savedSha); S.base.set(key, raw); S.names.set(name, key);
+          }
           syncCache(key, sent, raw);
           return;
         }
@@ -322,7 +333,7 @@
             if (raw === theirsRaw) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); continue; }
           }
           const text = docText(key, raw);
-          adds.push({ path: DIR + '/' + name, contents: enc(text) }); after.push({ key, name, raw, text });
+          adds.push({ path: DIR + '/' + name, contents: enc(text) }); after.push({ key, name, raw, text, sha: await gitSha(text) });
         }
         copies.forEach(e => adds.push({ path: DIR + '/' + e.sub + '/' + e.name, contents: enc(e.text) }));
         if (adds.length || dels.length) {
@@ -338,14 +349,13 @@
             throw new Error('GitHub did not answer the save (' + why + ')');   // may have landed: the next cycle's read sorts it out
           }
         }
+        checkTarget(x);
         const sent = new Map(batch);
         for (const a of after) {   // applied only once the commit is in
           if (a.gone) { S.sha.delete(a.key); S.base.delete(a.key); S.names.delete(a.name); syncCache(a.key, sent.get(a.key), null); continue; }
           const raw = a.keep !== undefined ? a.keep : a.raw;
           S.base.set(a.key, raw); S.names.set(a.name, a.key);
-          const sha = a.keep !== undefined ? a.sha : await gitSha(a.text);
-          checkTarget(x);
-          if (sha) S.sha.set(a.key, sha); else S.sha.delete(a.key);
+          if (a.sha) S.sha.set(a.key, a.sha); else S.sha.delete(a.key);
           syncCache(a.key, sent.get(a.key), raw);
         }
         extras.length = 0;
