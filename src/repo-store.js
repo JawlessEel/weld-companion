@@ -65,13 +65,13 @@
     const API = opt.api, cfg = opt.config, toast = opt.toast || (() => {}), DELAY = opt.delay == null ? 1500 : opt.delay;
     const enc = opt.encode || (s => (typeof Buffer !== 'undefined' ? Buffer.from(s, 'utf8').toString('base64') : btoa(unescape(encodeURIComponent(s)))));
     const dec = opt.decode || (b => (typeof Buffer !== 'undefined' ? Buffer.from(b, 'base64').toString('utf8') : decodeURIComponent(escape(atob(b)))));
-    const S = { cache: new Map(), base: new Map(), sha: new Map(), pending: new Map(), names: new Map(), loaded: false, loading: null, timer: null, flushing: null, inFlight: 0, error: '', conflicts: 0, listeners: [], verified: '', truncated: false, hold: 0, extras: [], gql: true };
+    const S = { cache: new Map(), base: new Map(), sha: new Map(), pending: new Map(), unconfirmed: new Map(), names: new Map(), loaded: false, loading: null, timer: null, flushing: null, inFlight: 0, error: '', conflicts: 0, listeners: [], verified: '', truncated: false, hold: 0, extras: [], gql: true };
     const changed = () => S.listeners.forEach(f => { try { f(); } catch (e) { } });
     const ident = x => x.owner + '/' + x.repo + '@' + String(x.branch || 'main');
     let target = null, loadingTarget = null;
     // Destination changes drop the old cache and queue. Replacing credentials for the same destination keeps unsaved
     // edits and their merge base, but pauses writes until the repo passes the private check with the new credentials.
-    function reset() { S.cache.clear(); S.base.clear(); S.sha.clear(); S.pending.clear(); S.names.clear(); S.extras = []; S.gql = true; S.loaded = false; S.verified = ''; S.truncated = false; if (S.timer) { clearTimeout(S.timer); S.timer = null; } }
+    function reset() { S.cache.clear(); S.base.clear(); S.sha.clear(); S.pending.clear(); S.unconfirmed.clear(); S.names.clear(); S.extras = []; S.gql = true; S.loaded = false; S.verified = ''; S.truncated = false; if (S.timer) { clearTimeout(S.timer); S.timer = null; } }
     function c() {
       const x = cfg(), next = x && x.owner && x.repo ? x : null;
       if (target && next && ident(target) === ident(next)) {
@@ -190,6 +190,7 @@
       throw new Error('GitHub answered ' + r.status + ' archiving a conflict for ' + key);
     }
     function syncCache(key, sent, saved) {
+      S.unconfirmed.delete(key);
       if (!S.pending.has(key)) {
         if (saved === null) S.cache.delete(key); else S.cache.set(key, saved);
         return;
@@ -210,8 +211,13 @@
       let sha = S.sha.get(key), baseRaw = S.base.get(key);
       for (let attempt = 0; attempt < 4; attempt++) {
         let r;
-        if (raw === null) { if (!sha) { syncCache(key, sent, null); return; } r = await request(x, 'DELETE', fpath(x, '', name), { message: 'Weld: delete ' + key, sha, branch: branchOf(x) }); }
-        else r = await request(x, 'PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(docText(key, raw)), sha: sha || undefined, branch: String(x.branch || 'main') });
+        if (raw === null) {
+          if (!sha && !S.unconfirmed.has(key)) { syncCache(key, sent, null); return; }
+          // A create may have landed without a reply. Read its content before treating the deletion as complete.
+          r = sha ? await request(x, 'DELETE', fpath(x, '', name), { message: 'Weld: delete ' + key, sha, branch: branchOf(x) }) : { status: 404 };
+        } else {
+          r = await request(x, 'PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(docText(key, raw)), sha: sha || undefined, branch: branchOf(x) });
+        }
         if (r.status === 200 || r.status === 201) {
           if (raw === null) { S.sha.delete(key); S.base.delete(key); S.names.delete(name); } else { S.sha.set(key, r.json && r.json.content && r.json.content.sha); S.base.set(key, raw); S.names.set(name, key); }
           syncCache(key, sent, raw);
@@ -227,7 +233,7 @@
           if (!f.doc || f.doc.key !== key) throw new Error('the file name for ' + key + ' is taken by another key; nothing was overwritten');
           const theirsRaw = JSON.stringify(f.doc && f.doc.value !== undefined ? f.doc.value : null);
           sha = f.sha;
-          if (raw === null) { if (theirsRaw === baseRaw) continue; S.sha.set(key, sha); S.conflicts++; syncCache(key, sent, theirsRaw); S.base.set(key, theirsRaw); toast('A file you deleted was changed on another computer, so it was kept.', 9000); changed(); return; }
+          if (raw === null) { if (theirsRaw === baseRaw || theirsRaw === S.unconfirmed.get(key)) continue; S.sha.set(key, sha); S.conflicts++; syncCache(key, sent, theirsRaw); S.base.set(key, theirsRaw); toast('A file you deleted was changed on another computer, so it was kept.', 9000); changed(); return; }
           const m = merge(key, baseRaw === undefined ? undefined : JSON.parse(baseRaw), JSON.parse(raw), JSON.parse(theirsRaw));
           for (const l of m.losers) await writeConflict(x, key, l);
           checkTarget(x);
@@ -290,7 +296,7 @@
           if (raw === null) {   // delete
             if (!f) { after.push({ key, name, gone: true }); continue; }
             if (f.oid !== known) {
-              if (theirsRaw !== S.base.get(key)) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); merged.push('kept'); continue; }   // changed elsewhere: keep it
+              if (theirsRaw !== S.base.get(key) && theirsRaw !== S.unconfirmed.get(key)) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); merged.push('kept'); continue; }   // changed elsewhere: keep it
             }
             dels.push({ path: DIR + '/' + name }); after.push({ key, name, gone: true }); continue;
           }
@@ -374,6 +380,7 @@
           } catch (e) {
             c(); const current = target;
             if (!current || ident(current) !== ident(x)) break;
+            batch.forEach(([key, raw]) => { if (raw !== null) S.unconfirmed.set(key, raw); });
             batch.forEach(([k, v]) => { if (!S.pending.has(k)) S.pending.set(k, S.cache.has(k) ? S.cache.get(k) : v); });
             S.extras = extras.concat(S.extras);
             if (current !== x) break;

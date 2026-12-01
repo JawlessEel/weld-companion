@@ -125,6 +125,24 @@ mk.toasts = [];
     await A.flush();
     assert.equal(JSON.parse(saved.files.get('_weld-data/' + R.fileName('unsaved')).text).value.local, true);
   }
+  for (const otherEdit of [false, true]) {
+    const saved = fakeGitHub(); let credential = 'previous', release, started;
+    const writing = new Promise(r => { started = r; });
+    const key = 'created-then-deleted', file = '_weld-data/' + R.fileName(key);
+    const A = R.create({ config: () => ({ owner: 'o', repo: 'r', token: credential }), delay: 0, api: async (method, path, body) => {
+      const response = await saved.api(method, path, body);
+      if (method === 'PUT' && path.endsWith(R.fileName(key))) { started(); await new Promise(r => { release = r; }); }
+      return response;
+    } });
+    await A.load(); A.set(key, { local: true }); const flushing = A.flush(); await writing;
+    A.set(key, null); credential = 'replacement'; const reloaded = A.load();
+    if (otherEdit) {
+      const remote = saved.files.get(file);
+      remote.text = JSON.stringify({ ...JSON.parse(remote.text), value: { remote: true } }); remote.sha += '-remote';
+    }
+    release(); await flushing; await reloaded; await A.flush();
+    assert.equal(saved.files.has(file), otherEdit, 'a queued delete removes the unconfirmed create but preserves an independent remote edit');
+  }
   {
     const saved = fakeGitHub(), A = mk(saved, 'queued'), B = mk(saved, 'remote');
     await A.load(); A.set('note', { original: true }); await A.flush(); await B.load();
@@ -279,6 +297,18 @@ mk.toasts = [];
       const archived = [...shared.files].filter(([name]) => name.includes('/conflicts/')).map(([, file]) => JSON.parse(file.text).value.revision);
       assert.deepEqual(archived.sort(), [2, 3], 'different writers archiving the same key in the same second retain both copies');
     } finally { global.Date = RealDate; }
+    const interrupted = fakeGql(); let release, started, delayMutation = true;
+    const mutationStarted = new Promise(r => { started = r; });
+    const interruptedStore = mkG({ api: async (method, path, body) => {
+      const response = await interrupted.api(method, path, body);
+      if (delayMutation && path === '/graphql' && /^mutation/.test(body.query)) {
+        delayMutation = false; started(); await new Promise(r => { release = r; }); return { status: 504 };
+      }
+      return response;
+    } });
+    await interruptedStore.load(); interruptedStore.set('ephemeral', 'new'); const interruptedFlush = interruptedStore.flush();
+    await mutationStarted; interruptedStore.set('ephemeral', null); release(); await interruptedFlush; await interruptedStore.flush();
+    assert.ok(!interrupted.files.has('_weld-data/' + R.fileName('ephemeral')), 'GraphQL deletes an unconfirmed local create after a later deletion');
   }
   console.log('repo store tests passed');
   process.exit(0);
