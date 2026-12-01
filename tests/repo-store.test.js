@@ -125,7 +125,7 @@ mk.toasts = [];
     await A.flush();
     assert.equal(JSON.parse(saved.files.get('_weld-data/' + R.fileName('unsaved')).text).value.local, true);
   }
-  for (const otherEdit of [false, true]) {
+  for (const otherEdit of [null, { remote: true }, { local: true }]) {
     const saved = fakeGitHub(); let credential = 'previous', release, started;
     const writing = new Promise(r => { started = r; });
     const key = 'created-then-deleted', file = '_weld-data/' + R.fileName(key);
@@ -138,10 +138,11 @@ mk.toasts = [];
     A.set(key, null); credential = 'replacement'; const reloaded = A.load();
     if (otherEdit) {
       const remote = saved.files.get(file);
-      remote.text = JSON.stringify({ ...JSON.parse(remote.text), value: { remote: true } }); remote.sha += '-remote';
+      const doc = JSON.parse(remote.text);
+      remote.text = JSON.stringify({ ...doc, savedAt: doc.savedAt + 1, value: otherEdit }); remote.sha += '-remote';
     }
     release(); await flushing; await reloaded; await A.flush();
-    assert.equal(saved.files.has(file), otherEdit, 'a queued delete removes the unconfirmed create but preserves an independent remote edit');
+    assert.equal(saved.files.has(file), !!otherEdit, 'a queued delete removes the exact unconfirmed create but preserves an independent remote write');
   }
   {
     const saved = fakeGitHub(), A = mk(saved, 'queued'), B = mk(saved, 'remote');
@@ -309,6 +310,22 @@ mk.toasts = [];
     await interruptedStore.load(); interruptedStore.set('ephemeral', 'new'); const interruptedFlush = interruptedStore.flush();
     await mutationStarted; interruptedStore.set('ephemeral', null); release(); await interruptedFlush; await interruptedStore.flush();
     assert.ok(!interrupted.files.has('_weld-data/' + R.fileName('ephemeral')), 'GraphQL deletes an unconfirmed local create after a later deletion');
+
+    const unseen = fakeGql(); let finishRead, startRead, failRead = true;
+    const readStarted = new Promise(r => { startRead = r; });
+    const unseenStore = mkG({ api: async (method, path, body) => {
+      if (failRead && path === '/graphql' && /^query/.test(body.query)) {
+        failRead = false; startRead(); await new Promise(r => { finishRead = r; }); throw new Error('read interrupted');
+      }
+      return unseen.api(method, path, body);
+    } });
+    await unseenStore.load(); unseenStore.set('same-value', true); const readFlush = unseenStore.flush();
+    await readStarted; unseenStore.set('same-value', null); finishRead(); await readFlush;
+    const sameValuePath = '_weld-data/' + R.fileName('same-value');
+    unseen.put(sameValuePath, JSON.stringify({ format: 'weld-data', key: 'same-value', savedAt: 10, value: true }));
+    await unseenStore.flush();
+    assert.equal(unseen.stats.commits.length, 0, 'a failed read cannot be mistaken for a submitted mutation');
+    assert.ok(unseen.files.has(sameValuePath));
   }
   console.log('repo store tests passed');
   process.exit(0);

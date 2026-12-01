@@ -33369,7 +33369,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     const S = { cache: new Map(), base: new Map(), sha: new Map(), pending: new Map(), unconfirmed: new Map(), names: new Map(), loaded: false, loading: null, timer: null, flushing: null, inFlight: 0, error: '', conflicts: 0, listeners: [], verified: '', truncated: false, hold: 0, extras: [], gql: true };
     const changed = () => S.listeners.forEach(f => { try { f(); } catch (e) { } });
     const ident = x => x.owner + '/' + x.repo + '@' + String(x.branch || 'main');
-    let target = null, loadingTarget = null;
+    let target = null, loadingTarget = null, generation = 0;
     // Destination changes drop the old cache and queue. Replacing credentials for the same destination keeps unsaved
     // edits and their merge base, but pauses writes until the repo passes the private check with the new credentials.
     function reset() { S.cache.clear(); S.base.clear(); S.sha.clear(); S.pending.clear(); S.unconfirmed.clear(); S.names.clear(); S.extras = []; S.gql = true; S.loaded = false; S.verified = ''; S.truncated = false; if (S.timer) { clearTimeout(S.timer); S.timer = null; } }
@@ -33377,20 +33377,33 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       const x = cfg(), next = x && x.owner && x.repo ? x : null;
       if (target && next && ident(target) === ident(next)) {
         if (target.token !== next.token) {
-          target = { ...next }; S.loaded = false; S.verified = ''; S.error = ''; S.gql = true;
+          target = { ...next, generation }; S.loaded = false; S.verified = ''; S.error = ''; S.gql = true;
         }
         return target.token ? target : null;
       }
-      if (target || next) { reset(); S.error = ''; target = next && { ...next }; }
+      if (target || next) { reset(); S.error = ''; generation++; target = next && { ...next, generation }; }
       return target && target.token ? target : null;
     }
     function checkTarget(x) { if (c() !== x) throw new Error('GitHub configuration changed'); }
-    async function request(x, method, path, body) {
+    async function request(x, method, path, body, writes = []) {
       checkTarget(x);
-      const result = await API(method, path, body);
-      checkTarget(x);
+      function remember() {
+        if (!target || target.generation !== x.generation) return;
+        for (const [key, text] of writes) {
+          if (!S.unconfirmed.has(key)) S.unconfirmed.set(key, new Set());
+          S.unconfirmed.get(key).add(text);
+        }
+      }
+      let result;
+      try { result = await API(method, path, body); }
+      catch (e) { c(); remember(); throw e; }
+      const current = c(), status = result && result.status;
+      if (!status || status === 408 || status === 499 || status >= 500 || (status === 200 && !result.json) ||
+          (current !== x && status >= 200 && status < 300)) remember();
+      if (current !== x) throw new Error('GitHub configuration changed');
       return result;
     }
+    const wasSubmitted = (key, text) => S.unconfirmed.get(key)?.has(text) === true;
     const base = x => '/repos/' + encodeURIComponent(x.owner) + '/' + encodeURIComponent(x.repo);
     const q = x => '?ref=' + encodeURIComponent(String(x.branch || 'main').replace(/^refs\/heads\//, ''));
     const fpath = (x, sub, name) => base(x) + '/contents/' + DIR + (sub ? '/' + sub : '') + '/' + name;
@@ -33517,7 +33530,8 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           // A create may have landed without a reply. Read its content before treating the deletion as complete.
           r = sha ? await request(x, 'DELETE', fpath(x, '', name), { message: 'Weld: delete ' + key, sha, branch: branchOf(x) }) : { status: 404 };
         } else {
-          r = await request(x, 'PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(docText(key, raw)), sha: sha || undefined, branch: branchOf(x) });
+          const text = docText(key, raw);
+          r = await request(x, 'PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(text), sha: sha || undefined, branch: branchOf(x) }, [[key, text]]);
         }
         if (r.status === 200 || r.status === 201) {
           if (raw === null) { S.sha.delete(key); S.base.delete(key); S.names.delete(name); } else { S.sha.set(key, r.json && r.json.content && r.json.content.sha); S.base.set(key, raw); S.names.set(name, key); }
@@ -33534,7 +33548,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           if (!f.doc || f.doc.key !== key) throw new Error('the file name for ' + key + ' is taken by another key; nothing was overwritten');
           const theirsRaw = JSON.stringify(f.doc && f.doc.value !== undefined ? f.doc.value : null);
           sha = f.sha;
-          if (raw === null) { if (theirsRaw === baseRaw || theirsRaw === S.unconfirmed.get(key)) continue; S.sha.set(key, sha); S.conflicts++; syncCache(key, sent, theirsRaw); S.base.set(key, theirsRaw); toast('A file you deleted was changed on another computer, so it was kept.', 9000); changed(); return; }
+          if (raw === null) { if (theirsRaw === baseRaw || wasSubmitted(key, f.text)) continue; S.sha.set(key, sha); S.conflicts++; syncCache(key, sent, theirsRaw); S.base.set(key, theirsRaw); toast('A file you deleted was changed on another computer, so it was kept.', 9000); changed(); return; }
           const m = merge(key, baseRaw === undefined ? undefined : JSON.parse(baseRaw), JSON.parse(raw), JSON.parse(theirsRaw));
           for (const l of m.losers) await writeConflict(x, key, l);
           checkTarget(x);
@@ -33586,18 +33600,18 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
         const adds = [], dels = [], after = [], merged = [], copies = extras.slice(); held.length = 0;
         for (let i = 0; i < batch.length; i++) {
           const key = batch[i][0], name = names[i], f = st.files[i], known = S.sha.get(key);
-          let raw = batch[i][1], theirsRaw = null, theirsSha = f ? f.oid : null;
+          let raw = batch[i][1], theirsRaw = null, theirsText = f && f.text, theirsSha = f ? f.oid : null;
           if (f && f.oid !== known) {   // the repo copy is not the one this computer last synced
             let doc = null;
             if (typeof f.text === 'string') { try { doc = JSON.parse(f.text); } catch (e) { } }
-            else { const rf = await readFile(x, { name }); doc = rf && rf.doc; theirsSha = rf ? rf.sha : theirsSha; }   // large or binary: REST read
+            else { const rf = await readFile(x, { name }); doc = rf && rf.doc; theirsText = rf && rf.text; theirsSha = rf ? rf.sha : theirsSha; }   // large or binary: REST read
             if (!doc || doc.key !== key) { held.push(batch[i]); continue; }   // the file name is taken by another key: never overwrite it
             theirsRaw = JSON.stringify(doc.value === undefined ? null : doc.value);
           }
           if (raw === null) {   // delete
             if (!f) { after.push({ key, name, gone: true }); continue; }
             if (f.oid !== known) {
-              if (theirsRaw !== S.base.get(key) && theirsRaw !== S.unconfirmed.get(key)) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); merged.push('kept'); continue; }   // changed elsewhere: keep it
+              if (theirsRaw !== S.base.get(key) && !wasSubmitted(key, theirsText)) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); merged.push('kept'); continue; }   // changed elsewhere: keep it
             }
             dels.push({ path: DIR + '/' + name }); after.push({ key, name, gone: true }); continue;
           }
@@ -33616,7 +33630,8 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           const keys = batch.map(([k]) => k), headline = 'Weld: save ' + (keys.length === 1 ? keys[0] : keys.length + ' items (' + keys.slice(0, 3).join(', ') + (keys.length > 3 ? ', ...' : '') + ')');
           const input = { branch: { repositoryNameWithOwner: x.owner + '/' + x.repo, branchName: branchOf(x) }, message: { headline }, expectedHeadOid: st.head, fileChanges: { additions: adds } };
           if (dels.length) input.fileChanges.deletions = dels;
-          const r = await request(x, 'POST', '/graphql', { query: 'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', variables: { input } });
+          const writes = after.filter(a => a.text).map(a => [a.key, a.text]);
+          const r = await request(x, 'POST', '/graphql', { query: 'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', variables: { input } }, writes);
           if (!(gqlOk(r) && r.json.data.createCommitOnBranch && r.json.data.createCommitOnBranch.commit)) {
             const why = (r && r.json && r.json.errors && r.json.errors.map(e => e.message).join('; ')) || (r && r.error) || ('HTTP ' + (r && r.status));
             if (r && r.status === 200 && /expected branch to point to|but it did not|expectedHeadOid/i.test(why)) continue;   // moved: re-read, re-merge
@@ -33680,8 +33695,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
             }
           } catch (e) {
             c(); const current = target;
-            if (!current || ident(current) !== ident(x)) break;
-            batch.forEach(([key, raw]) => { if (raw !== null) S.unconfirmed.set(key, raw); });
+            if (!current || current.generation !== x.generation) break;
             batch.forEach(([k, v]) => { if (!S.pending.has(k)) S.pending.set(k, S.cache.has(k) ? S.cache.get(k) : v); });
             S.extras = extras.concat(S.extras);
             if (current !== x) break;
