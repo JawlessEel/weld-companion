@@ -33391,6 +33391,9 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     const fpath = (x, sub, name) => base(x) + '/contents/' + DIR + (sub ? '/' + sub : '') + '/' + name;
     const docText = (key, raw) => '{"format":"weld-data","v":1,"key":' + JSON.stringify(key) + ',"savedAt":' + Date.now() + ',"value":' + raw + '}';
     const stampNow = () => new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+    const archiveWriter = typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : Math.random().toString(36).slice(2);
+    let archiveSeq = 0;
+    const archiveName = (key, kind) => fileName(key).replace(/\.json$/, '') + '-' + kind + '-' + stampNow() + '-' + archiveWriter + '-' + (++archiveSeq) + '.json';
     const branchOf = x => String(x.branch || 'main').replace(/^refs\/heads\//, '');
     // Git's blob hash of what was written, so the next load knows the file is ours (null: the next read re-learns it).
     const subtle = opt.subtle || (typeof crypto !== 'undefined' && crypto && crypto.subtle) || null;
@@ -33492,7 +33495,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       if (queued === null || sent === null || saved === null || sent === saved) return;
       const rebased = merge(key, JSON.parse(sent), JSON.parse(queued), JSON.parse(saved));
       for (const value of rebased.losers) {
-        const name = fileName(key).replace(/\.json$/, '') + '-rebased-' + stampNow() + '-' + S.extras.length + '.json';
+        const name = archiveName(key, 'rebased');
         S.extras.push({ sub: 'conflicts', name, text: docText(key, JSON.stringify(value === undefined ? null : value)) });
       }
       const raw = JSON.stringify(rebased.value === undefined ? null : rebased.value);
@@ -33590,7 +33593,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           if (theirsRaw !== null) {
             if (theirsRaw === raw) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); continue; }   // already there (e.g. an earlier commit landed without a reply)
             const baseRaw = S.base.get(key), m = merge(key, baseRaw === undefined ? undefined : JSON.parse(baseRaw), JSON.parse(raw), JSON.parse(theirsRaw));
-            m.losers.forEach(l => copies.push({ sub: 'conflicts', name: name.replace(/\.json$/, '') + '-merged-' + stampNow() + '-' + copies.length + '.json', text: docText(key, JSON.stringify(l === undefined ? null : l)) }));
+            m.losers.forEach(l => copies.push({ sub: 'conflicts', name: archiveName(key, 'merged'), text: docText(key, JSON.stringify(l === undefined ? null : l)) }));
             raw = JSON.stringify(m.value === undefined ? null : m.value); merged.push(m.losers.length ? 'lost' : 'merged');
             if (raw === theirsRaw) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); continue; }
           }
@@ -33686,7 +33689,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
         let raw; try { raw = JSON.stringify(value === undefined ? null : value); } catch (e) { out.set(key, null); continue; }
         if (!S.cache.has(key) || S.cache.get(key) === null) { out.set(key, set(key, value) ? 'moved' : null); continue; }
         if (raw === S.cache.get(key)) { out.set(key, 'moved'); continue; }
-        const e = { sub: 'legacy', name: fileName(key).replace(/\.json$/, '') + '-' + source + '-' + stampNow() + '-' + S.extras.length + '.json', text: docText(key, raw) };
+        const e = { sub: 'legacy', name: archiveName(key, source), text: docText(key, raw) };
         S.extras.push(e); filed.set(key, e); out.set(key, 'filed');
       }
       if (S.timer) { clearTimeout(S.timer); S.timer = null; }

@@ -249,6 +249,20 @@ mk.toasts = [];
     assert.deepEqual(JSON.parse(g.files.get('_weld-data/' + R.fileName('outRules')).text).value, [2]);
     assert.equal(A.pending(), 1); assert.match(A.status(), /boundaries.*taken by another key/);
     assert.ok(g.stats.commits.every(c => c.fileChanges.additions.every(a => a.path.startsWith('_weld-data/'))), 'only _weld-data is ever written');
+
+    const shared = fakeGql(), writer = mkG(shared), C = mkG(shared), D = mkG(shared);
+    const RealDate = Date;
+    global.Date = class extends RealDate {
+      constructor(...args) { super(...(args.length ? args : [1600000000000])); }
+      static now() { return 1600000000000; }
+    };
+    try {
+      await writer.load(); writer.set('draft', { revision: 1 }); await writer.flush(); await C.load(); await D.load();
+      writer.set('draft', { revision: 5 }); await writer.flush();
+      C.set('draft', { revision: 2 }); await C.flush(); D.set('draft', { revision: 3 }); await D.flush();
+      const archived = [...shared.files].filter(([name]) => name.includes('/conflicts/')).map(([, file]) => JSON.parse(file.text).value.revision);
+      assert.deepEqual(archived.sort(), [2, 3], 'different writers archiving the same key in the same second retain both copies');
+    } finally { global.Date = RealDate; }
   }
   console.log('repo store tests passed');
   process.exit(0);
