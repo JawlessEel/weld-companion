@@ -24,9 +24,12 @@
     }
     return offset === file.size;
   }
-  async function save({ root, slug, backup, crypto, overwrite = false, active = () => true, progress = () => {} }) {
+  async function save({ root, slug, backup, crypto, overwrite = false, snapshot = false, active = () => true, progress = () => {} }) {
     if (!/^[a-z0-9][a-z0-9_-]*$/i.test(slug)) throw new Error('Unsafe generator name');
-    const prefix = slug + '/', manifestPath = prefix + MANIFEST;
+    const prefix = slug + '/';
+    const snapshotPath = snapshot ? prefix + '.weld-backup/snapshots/' + new Date().toISOString().replace(/[:.]/g, '-') + '-' + crypto.randomUUID() : '';
+    const diskPath = path => snapshotPath ? snapshotPath + '/' + path.slice(prefix.length) : path;
+    const manifestPath = diskPath(prefix + MANIFEST);
     const previousFile = await existing(root, manifestPath);
     let previous = null;
     if (previousFile) {
@@ -58,12 +61,13 @@
       const content = source.read ? await source.read() : source.content;
       return source.encoding === 'base64' ? Uint8Array.from(atob(content), c => c.charCodeAt(0)) : new TextEncoder().encode(content);
     }
-    const metadata = record => ({ path: record.path, kind: record.kind, url: record.url, originalPath: record.originalPath, size: 0, parts: [] });
+    const metadata = record => ({ path: snapshotPath ? record.path.slice(prefix.length) : record.path, kind: record.kind, url: record.url, originalPath: record.originalPath, size: 0, parts: [] });
     check();
     for (const [index, record] of records.entries()) {
       if (!B.safePath(record.path) || !record.path.startsWith(prefix)) throw new Error('Backup file leaves the selected generator folder');
       check(); progress(index + 1, records.length);
-      const before = await existing(root, record.path);
+      const path = diskPath(record.path);
+      const before = await existing(root, path);
       const old = prior.get(record.path);
       let scanned = null;
       if (!overwrite && old && before) {
@@ -79,7 +83,7 @@
           throw new Error('Computer copy changed: ' + record.path + '. Download manually to replace it.');
         }
       }
-      const target = await fileHandle(root, record.path, true), stream = await target.createWritable();
+      const target = await fileHandle(root, path, true), stream = await target.createWritable();
       const next = metadata(record);
       let closed = false;
       try {
@@ -104,7 +108,7 @@
       try { await stream.write(text); check(); await stream.close(); }
       catch (e) { await stream.abort().catch(() => {}); throw e; }
     }
-    return { written, files: manifest.files.length, bytes: backup.bytes, unavailable: manifest.unavailable };
+    return { written, files: manifest.files.length, bytes: backup.bytes, unavailable: manifest.unavailable, snapshotPath };
   }
   const api = { save };
   if (typeof module === 'object' && module.exports) module.exports = api;

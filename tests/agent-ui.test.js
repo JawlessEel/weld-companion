@@ -11,12 +11,12 @@ const P = require('../src/project-core.js');
 class Element {
   constructor(tag, attrs = {}, children = []) {
     this.tagName = tag; this.attrs = attrs; this.children = []; this.events = {}; this.style = {};
-    this.value = attrs.value || ''; this.checked = false; this.disabled = false; this.textContent = attrs.text || '';
+    this.value = attrs.value || ''; this.checked = false; this.disabled = Object.hasOwn(attrs, 'disabled'); this.textContent = attrs.text || '';
     children.forEach(c => this.appendChild(c));
     if (attrs.onclick) this.events.click = attrs.onclick;
   }
   appendChild(c) { if (c) { c.parentNode = this; this.children.push(c); } return c; }
-  removeChild(c) { this.children = this.children.filter(x => x !== c); }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); c.parentNode = null; }
   replaceChild(next, old) { const i = this.children.indexOf(old); if (i >= 0) { next.parentNode = this; this.children[i] = next; } }
   get firstChild() { return this.children[0] || null; }
   querySelector(sel) { const id = sel.replace('#', ''); return walk(this).find(n => n.attrs.id === id) || null; }
@@ -83,6 +83,19 @@ const render = () => window.weldAgents.render(parent);
   const stopBtn = byText('Stop'); assert.ok(stopBtn && !stopBtn.disabled, 'Stop enabled while running');
   stopBtn.click();
   assert.ok(textDump().includes('Stopped'), 'Stop surfaces a stopped state');
+  let finish;
+  host.aiAsk = () => ({ abort() {}, promise: new Promise(r => { finish = r; }) });
+  byText('Run agent').click();
+  while (parent.firstChild) parent.removeChild(parent.firstChild);
+  const skills = parent.appendChild(new Element('div', { text: 'Skills tab' }));
+  finish('Background answer'); await tick();
+  assert.equal(parent.firstChild, skills, 'background completion leaves a different tab mounted');
+  render(); assert.ok(textDump().includes('Background answer'));
+  byText('Run agent').click();
+  const reopened = new Element('main');
+  window.weldAgents.render(reopened);
+  finish('Reopened drawer answer'); await tick();
+  assert.ok(walk(reopened).some(n => n.textContent === 'Reopened drawer answer'), 'a reopened drawer receives the running agent’s answer');
 
   // ---- create a custom agent, persist, appears in the list ----
   render(); byText('+ New agent').click();
@@ -96,6 +109,27 @@ const render = () => window.weldAgents.render(parent);
   byText('Save agent').click();
   assert.ok(Array.isArray(saved.get('agents')) && saved.get('agents').some(a => a.name === 'My Helper'), 'custom agent persisted');
   assert.ok(agentCard('my-helper'), 'custom agent now in the list');
+  function saveNamedAgent(name) {
+    byText('+ New agent').click();
+    const nameField = walk(parent).find(n => n.attrs.placeholder === 'Agent name');
+    const roleField = walk(parent).find(n => n.tagName === 'textarea' && /analyst/.test(n.attrs.placeholder || ''));
+    nameField.value = name; nameField.events.input(); roleField.value = 'A separate profile'; roleField.events.input();
+    byText('Save agent').click();
+  }
+  for (const [name, id] of [['My-Helper', 'my-helper-2'], ['Explain', 'explain-2']]) {
+    saveNamedAgent(name);
+    assert.ok(agentCard(id));
+  }
+  assert.ok(agentCard('my-helper') && agentCard('explain'), 'collisions preserve earlier custom and built-in agents');
+  const longName = 'a'.repeat(37) + '-bc';
+  for (const id of [longName, 'a'.repeat(37) + '-2', 'a'.repeat(37) + '-3']) {
+    saveNamedAgent(longName);
+    assert.equal(agentCards().filter(card => card.attrs['data-agent'] === id).length, 1);
+  }
+  const boundaryName = 'b'.repeat(39);
+  saveNamedAgent(boundaryName); saveNamedAgent(boundaryName + ' extra');
+  assert.equal(agentCards().filter(card => card.attrs['data-agent'] === boundaryName).length, 1);
+  assert.ok(agentCard('b'.repeat(38) + '-2'), 'truncating a name at a hyphen cannot duplicate an ID');
 
   // ---- delete the custom agent ----
   agentCard('my-helper').click();

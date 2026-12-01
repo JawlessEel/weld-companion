@@ -130,15 +130,19 @@ function raw(port, { method = 'GET', path, headers = {}, body }) {
   await new Promise(r => setTimeout(r, 150));
   const ambiguous = await call('weld_get_source', {});
   assert.equal(ambiguous.isError, true);
-  assert.match(ambiguous.content[0].text, /Several Weld generators.*tab argument/);
+  assert.match(ambiguous.content[0].text, /Several Weld tabs.*tabId/);
   assert.deepEqual(JSON.parse((await call('weld_get_source', { tab: 'castle' })).content[0].text), { from: 'castle' });
   assert.equal(JSON.parse((await call('weld_get_source', { tab: 'zoo' })).content[0].text).pane, 'both');
   const missing = await call('weld_get_source', { tab: 'nowhere' });
-  assert.equal(missing.isError, true); assert.match(missing.content[0].text, /No connected Weld tab has "nowhere"/);
+  assert.equal(missing.isError, true); assert.match(missing.content[0].text, /No connected Weld tab matches/);
   assert.equal(JSON.parse((await call('weld_status', {})).content[0].text).tabs.length, 2);
+  const tabTwin = weld('tab-twin', 'zoo', 'edit', async () => ({ ok: true, result: { from: 'twin' } }));
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal((await call('weld_get_source', { tab: 'zoo' })).isError, true);
+  assert.deepEqual(JSON.parse((await call('weld_get_source', { tabId: 'tab-twin' })).content[0].text), { from: 'twin' });
 
   // A tab that stops polling is dropped from the connected list, and calls time out cleanly.
-  await tabA.stop(); await tabB.stop();
+  await Promise.all([tabA.stop(), tabB.stop(), tabTwin.stop()]);
   await new Promise(r => setTimeout(r, 1000));
   assert.equal(JSON.parse((await call('weld_status', {})).content[0].text).connected, false, 'stale tabs expire');
 
@@ -147,6 +151,10 @@ function raw(port, { method = 'GET', path, headers = {}, body }) {
   const slow = await call('weld_get_outline', {});
   assert.equal(slow.isError, true); assert.match(slow.content[0].text, /did not answer in time/);
   await silent.stop();
+  await raw(port, { path: '/weld/TESTTOKEN/poll?cid=paused-tab&slug=paused&mode=view&wait=0.01' });
+  assert.equal((await call('weld_get_outline', { tabId: 'paused-tab' })).isError, true);
+  const resumedPoll = await raw(port, { path: '/weld/TESTTOKEN/poll?cid=paused-tab&slug=paused&mode=view&wait=0.01' });
+  assert.deepEqual(JSON.parse(resumedPoll.text).commands, [], 'expired queued commands are never delivered');
 
   // Weld-channel hygiene
   assert.equal((await raw(port, { path: '/weld/WRONG/poll?cid=abcd' })).status, 404);

@@ -40,9 +40,9 @@ them under `.weld-backup/assets/`. Browser cache reinstallation is not automated
 editor panel backups remain in the original generator folder.
 
 For a local download that also captures readable cached assets/models, use Dev's
-**Download all files and assets (this generator)**. This saves assembled files to
-the computer save folder and enables automatic updates only for generators you
-explicitly select; see [Folder sync](DEV.md#folder-sync).
+**Download all files and assets (this generator)**. Each manual download saves
+assembled files to a dated snapshot in the computer save folder. See
+[Folder sync](DEV.md#folder-sync).
 
 **Local asset coverage limits:** a userscript cannot read the browser's ordinary HTTP disk
 cache or other origins' storage. Private chat databases, IndexedDB, cookies,

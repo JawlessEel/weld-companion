@@ -205,7 +205,8 @@
           if (S.dirty) throw new Error('Build the prompt first to include your changed details.');
           if (!S.draft.trim()) throw new Error('Build a prompt first.');
           if (typeof H.openAI !== 'function') throw new Error('AI Helper is unavailable. Update the complete Weld userscript.');
-          H.openAI(S.draft, null); message('Loaded into the AI Helper (Tools → Model chat).');
+          if (H.openAI(S.draft, null, { append: true }) === false) throw new Error('Wait for the current AI request to finish first.');
+          message('Loaded into the AI Helper (Tools → Model chat).');
         } catch (e) { message(e.message || String(e), true); }
       } });
     wrap.appendChild(E('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } }, [send, toHelper, copy]));

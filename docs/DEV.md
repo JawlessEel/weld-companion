@@ -29,27 +29,18 @@ Also here: **Download published copy** (fetches the saved version from Perchance
 
 **Download all files and assets (this generator)** saves the current editor panels,
 all files from its selected `src` draft, and readable cached public assets/models
-into `<name>/` in the master save folder. Models are assembled into complete files
-under `.weld-backup/assets/`; source files keep their `src/` paths. The local
-`.weld-backup/local-manifest.json` records origins, file sizes and SHA-256 checksums.
+into a new dated snapshot under `<name>/.weld-backup/snapshots/` in the master
+save folder. Inside each snapshot, models are assembled under `.weld-backup/assets/`
+and source files keep their `src/` paths. A completed snapshot has a readable
+`.weld-backup/local-manifest.json` with origins, file sizes and SHA-256 checksums.
 This option uses the current editor, including unsaved changes, rather than the
 published copy. It requires the generator's editor and preview to be loaded.
 
-After that manual download succeeds, automatic project and asset updates are
-enabled **only for that generator**. Other generators require their own explicit
-selection. Checks run once a minute while that editor is visible and folder
-access remains granted; reopening its editor resumes them. The setting also
-works when ordinary folder watching is off. Unchanged files are not replaced,
-and a changed computer copy blocks automatic replacement when the browser copy
-changes too. Use a manual download to explicitly replace matching local files.
-Removed source/cache files are retained locally; the manifest lists the current
-snapshot. No private chat databases, credentials, ordinary HTTP cache or storage
-from other origins are exported; the status reports unavailable storage.
-
-**Pause project and asset updates (this generator)** stops just these updates.
-**Pause automatic writes in all tabs** stops both panel mirroring and all project
-and asset updates. Changing or disconnecting the save folder clears these
-opt-ins, so another location is never populated automatically.
+Project and asset snapshots are manual. A stopped download leaves earlier
+snapshots intact. The status reports unavailable assets or storage. Private
+chat databases, credentials, ordinary HTTP cache and storage from other origins
+are excluded. **Pause automatic writes in all tabs** stops panel mirroring and
+cancels an in-progress project snapshot.
 
 ## Agent bridge (MCP)
 
@@ -121,7 +112,7 @@ claude mcp add --scope user --transport http weld "http://127.0.0.1:8765/mcp/$(n
 | Tool | Does |
 |---|---|
 | `weld_get_primer` | Perchance syntax and editing rules (works even if Weld is not connected) |
-| `weld_status` | which tabs are connected and whether each editor is open |
+| `weld_status` | which tabs are connected, their `tabId` values, and whether each editor is open |
 | `weld_get_source` | the live source with line numbers, including unsaved edits |
 | `weld_get_findings`, `weld_get_outline`, `weld_find_usages`, `weld_search`, `weld_get_imports`, `weld_get_html_map` | the same analysis the Project tab shows |
 | `weld_sample` | re-rolls the generator and returns statistics. **Off unless you tick "Let agents run samples"**, because `update()` can have side effects on some generators |

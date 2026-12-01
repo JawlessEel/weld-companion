@@ -73,5 +73,14 @@ class Directory {
   const unsafe = await B.collect(opts); unsafe.manifest.files[0].path = 'other/src/file.bin';
   await assert.rejects(L.save({ root, slug: 'dad', backup: unsafe, crypto: webcrypto }), /selected generator/);
   assert.equal((await fs.readdir(temp)).join(), 'dad', 'no other generator is downloaded');
+  const complete = await L.save({ root, slug: 'dad', backup: await B.collect(opts), crypto: webcrypto, snapshot: true });
+  const completeManifest = path.join(temp, complete.snapshotPath, '.weld-backup/local-manifest.json');
+  const originalManifest = await fs.readFile(completeManifest, 'utf8');
+  assert.ok(JSON.parse(originalManifest).files.some(f => f.path === 'src/file.bin'), 'snapshot manifest paths are relative to that snapshot');
+  const interrupted = await B.collect(opts);
+  interrupted.files.find(f => f.path.includes('/.weld-backup/parts/')).read = async () => { throw new Error('model disappeared'); };
+  await assert.rejects(L.save({ root, slug: 'dad', backup: interrupted, crypto: webcrypto, snapshot: true }), /model disappeared/);
+  assert.deepEqual(await fs.readFile(path.join(temp, complete.snapshotPath, 'src/file.bin')), source);
+  assert.equal(await fs.readFile(completeManifest, 'utf8'), originalManifest, 'a cancelled download preserves the completed snapshot');
   console.log('Local backup: assembled binary files, unchanged writes, conflicts, cancellation and generator scope passed');
 })().catch(e => { console.error(e); process.exitCode = 1; });

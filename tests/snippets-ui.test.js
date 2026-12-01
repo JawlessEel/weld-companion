@@ -60,10 +60,14 @@ assert.ok(leaf('meta'), 're-expanded');
 
 // ---- filter: typing narrows the tree to matches ----
 const search = walk(parent).find(n => n.tagName === 'input' && n.attrs.type === 'search');
+search.value = 'k'; search.events.input();
+assert.ok(walk(parent).includes(search), 'the same search field stays mounted between keystrokes');
 search.value = 'kv'; search.events.input();
 const after = leaves().map(n => n.attrs['data-leaf']);
 assert.ok(after.includes('kv-usage'), 'match shown');
 assert.ok(!after.includes('meta'), 'non-matches filtered out');
 assert.ok(after.every(id => /kv/i.test(Core.findById(id).name + Core.findById(id).desc)), 'only matches remain');
+search.value = ''; search.events.input();
+assert.ok(leaf('meta'), 'clearing the filter restores previous folder expansion');
 
 console.log('Snippets UI (code-only) tests passed');

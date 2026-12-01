@@ -48,7 +48,7 @@
 
   function renderNode(node, depth, into) {
     if (!C.isFolder(node)) { into.appendChild(leafRow(node, depth)); return; }
-    const open = expandedSet().has(node.id);
+    const open = !!S.query.trim() || expandedSet().has(node.id);
     into.appendChild(folderRow(node, depth, () => { toggle(node.id); }, open));
     if (node.note && open && depth === 0) into.appendChild(E('div', { class: 'wc-section-note', style: { paddingLeft: ((depth + 1) * 16 + 8) + 'px', margin: '0 0 4px' }, text: node.note }));
     if (open) node.children.forEach(c => renderNode(c, depth + 1, into));
@@ -68,21 +68,22 @@
 
     const search = E('input', { type: 'search', placeholder: 'Filter snippets…', 'aria-label': 'Filter', style: { width: '100%', boxSizing: 'border-box', border: '1px solid var(--wc-line,#555)', borderRadius: '8px', padding: '9px', background: 'var(--wc-input,rgba(0,0,0,.18))', color: 'inherit', font: 'inherit', margin: '10px 0 8px' } });
     search.value = S.query;
-    search.addEventListener('input', () => { S.query = search.value; render(parent); });
+    search.addEventListener('input', () => { S.query = search.value; renderTree(treeEl); });
     wrap.appendChild(search);
 
     const treeEl = E('div', { 'aria-label': 'Snippets and skills tree', style: { border: '1px solid var(--wc-line,#555)', borderRadius: '10px', padding: '6px', maxHeight: '460px', overflow: 'auto' } });
-    const root = S.query.trim() ? C.search(S.query) : C.tree();
-    // When filtering, force every surviving folder open so matches are visible.
-    if (S.query.trim()) { const all = C.walk(root).filter(C.isFolder).map(f => f.id); S.expanded = new Set(all); }
-    if (!root.children.length) treeEl.appendChild(note('No snippets or skills match “' + S.query + '”.'));
-    else root.children.forEach(f => renderNode(f, 0, treeEl));
+    renderTree(treeEl);
     wrap.appendChild(treeEl);
 
     if (!H.slug || !H.isEdit || !H.isEdit()) wrap.appendChild(note('Open a generator’s #edit page to insert snippets at the cursor.'));
     parent.appendChild(wrap);
-    // Restore default expansion after a filter is cleared.
-    if (!S.query.trim() && S.expanded && S.expanded.size === 0) S.expanded = defaultExpanded();
+  }
+
+  function renderTree(treeEl) {
+    while (treeEl.firstChild) treeEl.removeChild(treeEl.firstChild);
+    const root = S.query.trim() ? C.search(S.query) : C.tree();
+    if (!root.children.length) treeEl.appendChild(note('No snippets match “' + S.query + '”.'));
+    else root.children.forEach(f => renderNode(f, 0, treeEl));
   }
 
   window.weldSnippets = { render };

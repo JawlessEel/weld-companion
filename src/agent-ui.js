@@ -13,6 +13,7 @@
 
   // Module-level so the tab survives re-render (selection, transcript, a running job).
   const S = { selectedId: null, input: '', run: null, editing: null };
+  let mount = null;
 
   function storedAgents() { const v = H.get(AGENTS_KEY, []); return Array.isArray(v) ? v : []; }
   function allAgents() { return A.mergeAgents(storedAgents()); }
@@ -24,6 +25,7 @@
     const agents = allAgents();
     if (!S.selectedId || !agents.some(a => a.id === S.selectedId)) S.selectedId = agents[0] ? agents[0].id : null;
     const wrap = E('div', { id: 'wc-agents-body' });
+    mount = wrap;
 
     wrap.appendChild(E('h2', { text: 'Agents', style: { margin: '0 0 8px', fontSize: '20px' } }));
     wrap.appendChild(note('Give an agent a job on the current generator. It uses your AI model to look things up (read-only) and report back. Agents never change a generator — they investigate and advise.'));
@@ -85,9 +87,11 @@
     box.appendChild(input);
 
     const running = !!(S.run && S.run.agentId === agent.id && S.run.busy);
-    const runBtn = E('button', { type: 'button', class: 'wc-btn wc-primary', text: running ? 'Running…' : 'Run agent', disabled: running ? '' : undefined,
+    const runBtn = E('button', { type: 'button', class: 'wc-btn wc-primary', text: running ? 'Running…' : 'Run agent',
       onclick: () => startRun(parent, agent) });
-    const stopBtn = E('button', { type: 'button', class: 'wc-btn', text: 'Stop', disabled: running ? undefined : '', onclick: () => stopRun(parent) });
+    const stopBtn = E('button', { type: 'button', class: 'wc-btn', text: 'Stop', onclick: () => stopRun(parent) });
+    runBtn.disabled = running;
+    stopBtn.disabled = !running;
     box.appendChild(E('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } }, [runBtn, stopBtn]));
 
     box.appendChild(buildTranscript(agent));
@@ -115,7 +119,11 @@
     return t;
   }
 
-  function refreshTranscript(parent) {
+  const activeParent = () => mount && mount.isConnected !== false && mount.parentNode;
+
+  function refreshTranscript() {
+    const parent = activeParent();
+    if (!parent) return;
     const old = parent.querySelector && parent.querySelector('#wc-agent-transcript');
     const agent = allAgents().find(a => a.id === S.selectedId);
     if (!old || !agent) { render(parent); return; }
@@ -127,7 +135,7 @@
     if (S.run && S.run.busy) return;
     const project = currentProject();
     if (!project) { S.run = { agentId: agent.id, busy: false, steps: [], reply: '', error: 'Open a generator first — there is nothing for the agent to read.', status: '' }; render(parent); return; }
-    const toolbox = D.makeToolbox(() => currentProject());
+    const toolbox = D.makeToolbox(() => project);
     const run = { agentId: agent.id, busy: true, cancelled: false, abort: null, steps: [], reply: '', error: '', exhausted: false, status: 'Thinking…' };
     S.run = run;
     const ask = (system, user) => {
@@ -139,13 +147,15 @@
     A.runAgent(agent, {
       ask: ask, toolbox: toolbox, input: S.input,
       isCancelled: () => run.cancelled,
-      onStep: (step) => { if (run.cancelled) return; run.steps.push(step); run.status = 'Thinking…'; refreshTranscript(parent); }
+      onStep: (step) => { if (run.cancelled) return; run.steps.push(step); run.status = 'Thinking…'; refreshTranscript(); }
     }).then(r => {
+      if (S.run !== run || run.cancelled) return;
       run.busy = false; run.reply = (r && r.reply) || '(no answer)'; run.exhausted = !!(r && r.exhausted); run.status = '';
-      render(parent);
+      const active = activeParent(); if (active) render(active);
     }, e => {
+      if (S.run !== run || run.cancelled) return;
       run.busy = false; run.error = (e && e.message) || String(e); run.status = '';
-      render(parent);
+      const active = activeParent(); if (active) render(active);
     });
   }
 
@@ -199,6 +209,14 @@
         const v = A.validateAgent(draft);
         if (!v.ok) { msg.textContent = v.error; return; }
         const normalized = A.normalizeAgent(draft);
+        if (!draft.id) {
+          const used = new Set(allAgents().map(a => a.id));
+          const base = normalized.id;
+          for (let n = 2; used.has(normalized.id); n++) {
+            const suffix = '-' + n;
+            normalized.id = base.slice(0, 40 - suffix.length).replace(/-$/, '') + suffix;
+          }
+        }
         const customs = storedAgents().filter(a => A.normalizeAgent(a).id !== normalized.id);
         customs.push(normalized);
         if (saveCustom(customs) === false) { msg.textContent = 'Could not save — browser storage may be full.'; return; }

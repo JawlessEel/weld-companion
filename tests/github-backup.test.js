@@ -249,10 +249,17 @@ const PY = spawnSync('python3', ['--version']).status === 0 ? 'python3' : 'pytho
     async function batchPush(files, onGitHub, mock = {}, o = {}) {
       const calls = [], progress = [];
       let headNow = 'head0', prevHead = 'p', okCount = 0;
+      const landedBlobs = new Map();
       const context = { console, Promise, setTimeout, setInterval, clearInterval, crypto: webcrypto, TextEncoder, atob, btoa, Uint8Array, ghApi(method, url, token, body, cb) {
         calls.push({ method, url, body });
-        if (url === '/graphql' && /^query/.test(body.query)) return mock.silent ? cb(Object.assign(new Error('GitHub request timed out.'), { stalled: true }), 0, null) : cb(null, 200, { data: { repository: { ref: { target: { oid: headNow, url: 'u', parents: { nodes: [{ oid: prevHead }] } } } } } });
-        if (method === 'GET' && url.includes('/compare/')) return cb(null, 200, { status: 'ahead', files: mock.movedBy.map(filename => ({ filename })) });
+        if (url === '/graphql' && /^query/.test(body.query)) {
+          if (!body.variables.ref) return cb(null, 200, { data: { repository: Object.fromEntries(Object.entries(body.variables).filter(([k]) => /^p\d+$/.test(k)).map(([k, expr]) => ['f' + k.slice(1), landedBlobs.get(expr) || null])) } });
+          return mock.silent ? cb(Object.assign(new Error('GitHub request timed out.'), { stalled: true }), 0, null) : cb(null, 200, { data: { repository: { ref: { target: { oid: headNow, url: 'u', parents: { nodes: [{ oid: prevHead }] } } } } } });
+        }
+        if (method === 'GET' && url.includes('/compare/')) {
+          const paths = mock.movedBy || [...landedBlobs.keys()].map(p => p.slice(p.indexOf(':') + 1)).concat(mock.extraChanged || []);
+          return cb(null, 200, { status: 'ahead', files: paths.map(filename => ({ filename })) });
+        }
         if (url === '/graphql') {
           const attempt = calls.filter(c => c.url === '/graphql' && /^mutation/.test(c.body.query)).length, act = mock.script && mock.script[attempt - 1];
           if (mock.refuse) return cb(null, 200, { errors: [{ message: 'nope' }] });
@@ -260,7 +267,11 @@ const PY = spawnSync('python3', ['--version']).status === 0 ? 'python3' : 'pytho
           if (mock.dead && attempt > 0) { mock.silent = true; return cb(Object.assign(new Error('GitHub request timed out.'), { stalled: true }), 0, null); }
           if (typeof act === 'number') return cb(null, act, {});
           if (act === 'stall') return cb(Object.assign(new Error('GitHub request timed out.'), { stalled: true }), 0, null);
-          if (act === 'landed') { prevHead = headNow; headNow = 'cL'; return cb(null, 499, {}); }
+          if (act === 'landed' || act === 'unrelated') {
+            prevHead = headNow; headNow = 'cL';
+            if (act === 'landed') for (const file of body.variables.input.fileChanges.additions) landedBlobs.set(headNow + ':' + file.path, { oid: gitSha(Buffer.from(file.contents, 'base64')) });
+            return cb(null, 499, {});
+          }
           if (typeof act === 'function' && act(body.variables.input)) return cb(null, 499, {});
           const n = ++okCount; prevHead = headNow; headNow = 'c' + n;
           return cb(null, 200, { data: { createCommitOnBranch: { commit: { oid: 'c' + n, url: 'https://github.com/o/r/commit/c' + n } } } });
@@ -311,6 +322,12 @@ const PY = spawnSync('python3', ['--version']).status === 0 ? 'python3' : 'pytho
     const landedAnyway = await batchPush(mk(), gh, { script: ['landed'] });
     assert.equal(landedAnyway.error, null); assert.equal(landedAnyway.commits.length, 2, 'the commit that landed despite the 499 is not sent again');
     assert.equal(landedAnyway.commits[1].expectedHeadOid, 'cL', 'the next batch builds on the landed commit');
+    const unrelated = await batchPush(mk(), gh, { script: ['unrelated'] });
+    assert.match(unrelated.error.message, /branch moved.*could not verify/);
+    assert.equal(unrelated.commits.length, 1, 'an unrelated child cannot acknowledge the current batch');
+    const mixed = await batchPush(mk(), gh, { script: ['landed'], extraChanged: ['dad/p.txt'] });
+    assert.match(mixed.error.message, /branch moved.*dad\/p\.txt/);
+    assert.equal(mixed.commits.length, 1, 'matching blobs cannot hide a concurrent edit to a later batch');
     const splitFiles = [{ path: 'dad/p.txt', content: 'panel' }, { path: 'dad/h.html', content: '<p>h</p>' }]
       .concat([1, 2, 3, 4].map(i => ({ path: 'dad/src/s' + i + '.bin', encoding: 'base64', read: async () => ['AQID', 'AQIE', 'AQIF', 'AQIG'][i - 1] })));
     const failBigBatch = input => input.fileChanges.additions.length > 3;

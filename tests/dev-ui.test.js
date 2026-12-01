@@ -67,6 +67,7 @@ const host = {
   version: '1.58.0',
   pageWindow: () => ({ showDirectoryPicker: async () => { picked = root; return root; } }),
   applyPane(pane, t) { applied.push([pane, t]); if (pane === 'dsl') live.dsl = t; else live.html = t; return true; },
+  apply(dsl, html) { return this.applyPane('dsl', dsl) && (html == null || this.applyPane('html', html)); },
   diff(a, b) { const x = a === b ? { add: 0, del: 0 } : { add: Math.max(1, b.split('\n').length - a.split('\n').length + 1), del: 1 }; return { rows: [{ cls: 'del', num: 1, text: 'old' }, { cls: 'add', num: 1, text: 'new' }], stats: x }; },
   jump(pane, line) { jumps.push([pane, line]); return true; },
   favorites: () => ['zoo', 'castle'],
@@ -159,8 +160,14 @@ const norm = t => t.replace(/\r\n?/g, '\n');
 
   // Declining the confirmation applies nothing.
   root.put('zoo/zoo-top-panel.txt', agentDsl + '  duck\n'); await dev.tick(true);
-  confirmAnswer = false; applied.length = 0; render(); click('Apply folder copy'); await sleep(50);
+  confirmAnswer = false; applied.length = 0; render(); click('Apply folder copy');
+  await until(() => dev.state.S.view, 2000, 'direct entry opens the diff');
+  click('Apply folder copy to editor'); await sleep(50);
   assert.equal(applied.length, 0); confirmAnswer = true;
+  root.put('zoo/zoo-top-panel.txt', agentDsl + '  swan\n');
+  click('Apply folder copy to editor');
+  await until(() => !dev.state.S.view, 2000, 'stale folder diff is rejected');
+  assert.equal(applied.length, 0, 'a subsequent disk edit needs its own review');
 
   // Editor edits while the folder is untouched -> editor-ahead; auto-mirror then writes them out.
   root.put('zoo/zoo-top-panel.txt', live.dsl); await dev.tick(true);          // folder == editor again
@@ -272,6 +279,16 @@ const norm = t => t.replace(/\r\n?/g, '\n');
   // an invalid token is replaced by the one the bridge hands out (pairing), so nothing has to be pasted
   render(); click('Connect'); await until(() => dev.state.B.state === 'connected', 4000, 'bridge paired and connected');
   assert.equal(host.get('bridge', {}).token, bridge.token, 'the paired token is saved');
+  dev.stopBridge(); flag('token', '0011'.repeat(8));
+  const request = host.request;
+  let pairAttempts = 0;
+  host.request = (options, callback) => {
+    if (new URL(options.url).pathname === '/pair' && ++pairAttempts === 1) return setTimeout(() => callback('temporary timeout'), 0);
+    return request(options, callback);
+  };
+  dev.startBridge();
+  await until(() => pairAttempts >= 2 && dev.state.B.state === 'connected', 5000, 're-pair retries after a transient pairing failure');
+  host.request = request;
   const st = data(await call('weld_status', {}));
   assert.equal(st.connected, true); assert.equal(st.tabs[0].generator, 'zoo'); assert.match(st.tabs[0].editor, /open/);
 
@@ -306,7 +323,9 @@ const norm = t => t.replace(/\r\n?/g, '\n');
   assert.equal(data(await call('weld_proposal_status', { id: p2.id })).status, 'stale');
   render(); assert.match(bodyText(), /out of date/);
   applied.length = 0; dev.state.S.view = null; render();
-  const staleApply = walk(parent).filter(n => n.tagName === 'button' && n.attrs.text === 'Apply').find(b => b.disabled);
+  assert.ok(!walk(parent).some(n => n.tagName === 'button' && /^(Apply|Apply to editor)$/.test(n.attrs.text)), 'proposal cards have no direct apply button');
+  click('Review diff');
+  const staleApply = walk(parent).filter(n => n.tagName === 'button' && n.attrs.text === 'Apply to editor').find(b => b.disabled);
   assert.ok(staleApply, 'Apply is disabled for a stale proposal');
   assert.equal(applied.length, 0);
   click('Reject'); assert.equal(data(await call('weld_proposal_status', { id: p2.id })).status, 'rejected');

@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/JawlessEel/weld-companion/issues
 // @downloadURL  https://raw.githubusercontent.com/JawlessEel/weld-companion/main/weld-companion.user.js
 // @updateURL    https://raw.githubusercontent.com/JawlessEel/weld-companion/main/weld-companion.user.js
-// @version      1.98.0
+// @version      1.98.1
 // @description  Quality-of-life upgrades for Perchance: favorites & recently-used, theme/reading comfort, save/copy/pin results, result history (undo-reroll), resizable inputs, generator folder management & CRUD, and an AI Helper you can edit or point at your own GPT (OpenAI / Anthropic / Google). All local, account-free. Companion to the Weld plugin suite; plus a federated Data Manager, an AICC pack (Lore Library, character round-trip, repair & recovery with quarantine), a Tools tab (AI Helper, character files), an Agents tab (in-browser, read-only assistants that investigate your generator with your own model), and a Library tab for readers (Scrapbook, chat story export, backup guardian) with night light in Comfort.
 // @author       therealwestninja
 // @match        https://perchance.org/*
@@ -56,7 +56,7 @@
 (function () {
   "use strict";
 
-  var WC_VERSION = "1.98.0"; // keep equal to @version (self-test report, working-copy README)
+  var WC_VERSION = "1.98.1"; // keep equal to @version (self-test report, working-copy README)
 
   // Top-frame only. With @noframes removed (so the Data Manager agent can run inside
   // generator sandbox frames), every existing module below must stay in the top frame.
@@ -315,6 +315,7 @@
     var n = document.createElement(tag);
     if (attrs)
       for (var k in attrs) {
+        if (attrs[k] === undefined) continue;
         if (k === "style" && typeof attrs[k] === "object") {
           for (var s in attrs[k]) n.style[s] = attrs[k][s];
         } else if (k === "class") n.className = attrs[k];
@@ -2991,7 +2992,7 @@
     var headMovedRe =
         /expected branch to point to|but it did not|expectedHeadOid/i,
       MOVES = 5;
-    function onlyWeldData(from, to, done) {
+    function onlyWeldData(from, to, done, batchPaths) {
       call(
         "GET",
         "/repos/" +
@@ -3014,11 +3015,11 @@
           )
             return done(false, "");
           var other = j.files
-            .map(function (f) {
-              return String((f && f.filename) || "");
+            .flatMap(function (f) {
+              return f && f.previous_filename ? [String(f.filename), String(f.previous_filename)] : [String((f && f.filename) || "")];
             })
             .filter(function (p) {
-              return p.indexOf("_weld-data/") !== 0;
+              return p.indexOf("_weld-data/") !== 0 && !(batchPaths && batchPaths.has(p));
             });
           done(!other.length, other.slice(0, 5).join(", "));
         },
@@ -3513,6 +3514,7 @@
                     items.push({
                       path: f.path,
                       b64: b64,
+                      sha: sha,
                       last: last.indexOf(f.path) !== -1,
                     });
                   nextFile();
@@ -3679,13 +3681,7 @@
                     target +
                     "…",
                 );
-                readHead(target, function (e2, now) {
-                  if (now && now.oid !== expected && now.parent === expected) {
-                    expected = now.oid;
-                    lastInfo = info(now.oid, now.url);
-                    done++;
-                    return commitNext();
-                  } // it landed
+                function retry(now) {
                   if (attempt < 2) {
                     progress(
                       "Retrying the same batch (" +
@@ -3730,6 +3726,25 @@
                         ")." +
                         resume(),
                     ),
+                  );
+                }
+                readHead(target, function (e2, now) {
+                  if (!now || now.oid === expected || now.parent !== expected || !b.every(function (it) { return it.sha; })) return retry(now);
+                  gql(
+                    "query($owner:String!,$name:String!," + b.map(function (_, i) { return "$p" + i + ":String!"; }).join(",") + "){repository(owner:$owner,name:$name){" + b.map(function (_, i) { return "f" + i + ":object(expression:$p" + i + "){...on Blob{oid}}"; }).join(" ") + "}}",
+                    b.reduce(function (vars, it, i) { vars["p" + i] = now.oid + ":" + it.path; return vars; }, { owner: o, name: repo }),
+                    function (err, status, json) {
+                      var found = !err && status === 200 && json && !json.errors && json.data && json.data.repository;
+                      if (!found || !b.every(function (it, i) { return found["f" + i] && found["f" + i].oid === it.sha; }))
+                        return cb(new Error("GitHub's branch moved and Weld could not verify the current batch. Press Push again to resume." + resume()));
+                      onlyWeldData(expected, now.oid, function (ok, other) {
+                        if (!ok) return cb(new Error("GitHub's branch moved during the unconfirmed batch" + (other ? " (" + other + ")" : "") + ". Check the branch, then press Push again to resume." + resume()));
+                        expected = now.oid;
+                        lastInfo = info(now.oid, now.url);
+                        done++;
+                        return commitNext();
+                      }, new Set(b.map(function (it) { return it.path; })));
+                    }, 1,
                   );
                 });
               },
@@ -12237,10 +12252,14 @@
     apply: function (dsl, html) {
       var d = dslView(),
         h = htmlView();
-      if (!isCmView(d)) return false;
-      var unmute = muteBugFinderError(),
+      if (!isCmView(d) || (html != null && !isCmView(h))) return false;
+      var before = html == null ? null : viewText(d),
+        unmute = muteBugFinderError(),
         ok = viewSet(d, dsl || "");
-      if (html != null && isCmView(h)) ok = viewSet(h, html) && ok;
+      if (ok && html != null && !viewSet(h, html)) {
+        viewSet(d, before);
+        ok = false;
+      }
       setTimeout(unmute, 2000);
       return ok;
     },
@@ -12420,15 +12439,20 @@
       fetchGenStatsMany(names, cb);
     },
     // Hand the user's request to the review-first AI workspace. Nothing is sent from here.
-    openAI: function (prompt, context) {
+    openAI: function (prompt, context, options) {
       if (AI_WORKSPACE.busy) {
         toast("Wait for the current AI request to finish first");
-        return;
+        return false;
       }
-      if (prompt) AI_WORKSPACE.prompt = prompt;
+      if (prompt && options && options.append && AI_WORKSPACE.prompt.trim()) {
+        var separator = "\n\n";
+        if (AI_WORKSPACE.prompt !== prompt && !AI_WORKSPACE.prompt.endsWith(separator + prompt))
+          AI_WORKSPACE.prompt += separator + prompt;
+      } else if (prompt) AI_WORKSPACE.prompt = prompt;
       AI_WORKSPACE.context = context || AI_WORKSPACE.context;
       AI_WORKSPACE.status = "";
       openWindow("tools");
+      return true;
     },
     // Programmatic one-shot AI call for in-browser agents (Agents tab). Uses the user's own
     // configured model via the keyed path here; the built-in Perchance helper cannot be driven
@@ -28998,18 +29022,27 @@
     notice('Wrote the editor to the folder.'); await tick(true);
   }
   async function applyFolder() {
-    const slug = H.slug(), live = H.isEdit() ? H.live() : null;
-    if (!live || live.dsl == null) return notice('Open the generator\u2019s editor first.');
-    const disk = await readPair(slug); if (!disk) return notice('No folder copy of this generator yet.');
+    const review = S.view;
+    if (!review || review.kind !== 'folder') return showFolderDiff();
+    const { slug, revision } = review;
+    const disk = await readPair(slug), live = H.slug() === slug && H.isEdit() && H.live();
+    if (S.view !== review) return;
+    if (F.revision !== revision || !disk || !live || live.dsl == null || !samePanels(disk, review.disk) || !samePanels(live, review.live)) {
+      S.view = null; notice('The editor or folder copy changed. Review the current diff before applying.'); draw(); return;
+    }
     if (!window.confirm('Replace the editor with the folder copy of "' + slug + '"?\n\nCtrl+Z undoes it, and you still press Save in Perchance.')) return;
-    const ok = H.applyPane('dsl', disk.dsl) && (disk.html == null || H.applyPane('html', disk.html));
+    const ok = H.slug() === slug && H.isEdit() && H.apply(disk.dsl, disk.html);
     if (ok) { await kvSet(folderBaseKey(slug), { dsl: disk.dsl, html: disk.html }); notice('Applied the folder copy. Review it, then Save.'); } else notice('Could not write to the editor.');
     S.view = null; await tick(true);
   }
+  function samePanels(a, b) { return norm(a.dsl) === norm(b.dsl) && (a.html == null ? null : norm(a.html)) === (b.html == null ? null : norm(b.html)); }
   async function showFolderDiff() {
-    const slug = H.slug(), live = H.isEdit() ? H.live() : null, disk = await readPair(slug);
-    if (!live || !disk) return notice('Both an open editor and a folder copy are needed to compare.');
-    S.view = { kind: 'folder', title: 'Editor \u2192 folder copy of ' + slug + ' (\u2212 only in the editor, + only in the folder)',
+    await refreshMasterFolder();
+    const slug = H.slug(), revision = F.revision, disk = await readPair(slug);
+    const live = H.slug() === slug && H.isEdit() && H.live();
+    if (F.revision !== revision || !live || live.dsl == null || !disk) return notice('Both an open editor and a folder copy are needed to compare.');
+    S.view = { kind: 'folder', slug, revision, live: { dsl: live.dsl, html: live.html }, disk,
+      title: 'Editor \u2192 folder copy of ' + slug + ' (\u2212 only in the editor, + only in the folder)',
       panes: [['Lists panel', norm(live.dsl), disk.dsl], ['HTML panel', norm(live.html || ''), disk.html == null ? norm(live.html || '') : disk.html]] };
     draw();
   }
@@ -29039,7 +29072,7 @@
     if (!D.safeSlug(slug) || !live || live.dsl == null) return notice('Open this generator\u2019s editor first.');
     if (!H.backup || !window.WeldLocalBackup) return notice('The project backup module is unavailable.');
     if (!F.handle || F.perm !== 'granted') return notice('Choose the computer save folder and allow access first.');
-    if (manual && !window.confirm('Download all project files and readable cached assets/models for "' + slug + '" into its folder in ' + F.name + '?\n\nThis uses the current editor and selected draft. Existing matching files are replaced. Automatic updates are then enabled ONLY for this generator while its editor is visible. Private chat data, credentials, HTTP cache and other origins are excluded.')) return;
+    if (manual && !window.confirm('Download all project files and readable cached assets/models for "' + slug + '" into a new snapshot in ' + F.name + '?\n\nThis uses the current editor and selected draft. Private chat data, credentials, HTTP cache and other origins are excluded.')) return;
     F.projectBusy = true; F.projectError = ''; F.projectSlug = slug; F.projectCheck = Date.now();
     F.projectStatus = 'Reading project and cached assets\u2026'; draw();
     const handle = F.handle, revision = F.revision, cancel = F.projectCancel;
@@ -29051,14 +29084,14 @@
     const run = async () => {
       if (!active()) throw new Error('Local project download paused or location changed');
       const backup = await H.backup.collect(slug, D.folderPaths(slug), live, !manual);
-      const result = await window.WeldLocalBackup.save({ root: handle, slug, backup, crypto: H.backup.crypto, overwrite: manual, active,
+      const result = await window.WeldLocalBackup.save({ root: handle, slug, backup, crypto: H.backup.crypto, snapshot: manual, active,
         progress: (n, total) => { F.projectStatus = 'Saving project files and assets ' + n + '/' + total; draw(); } });
-      if (!active()) throw new Error('Local project download paused or location changed');
       const p = paths(slug), canonical = D.folderPaths(slug);
-      if (p.dsl === canonical.dsl && p.html === canonical.html) await kvSet(folderBaseKey(slug), { dsl: norm(live.dsl), html: norm(live.html || '') });
+      if (!manual && p.dsl === canonical.dsl && p.html === canonical.html) await kvSet(folderBaseKey(slug), { dsl: norm(live.dsl), html: norm(live.html || '') });
       F.projectStatus = 'Saved ' + result.files + ' files (' + (result.bytes / 1048576).toFixed(1) + ' MiB); ' + result.written + ' updated.' +
+        (result.snapshotPath ? ' Snapshot: ' + result.snapshotPath : '') +
         (result.unavailable.length ? ' Unavailable: ' + result.unavailable.join('; ') : '');
-      if (manual) notice('Downloaded ' + slug + '. Automatic project and asset updates are on for this generator only.');
+      if (manual) notice('Downloaded a project snapshot for ' + slug + '.');
     };
     try {
       const locks = win().navigator && win().navigator.locks;
@@ -29104,14 +29137,15 @@
         startBridge();
       });
     }
-    B.running = true; B.gen = (B.gen || 0) + 1; B.state = 'connecting'; B.error = ''; B.backoff = 0; draw(); poll(B.gen);
+    B.running = true; B.gen = (B.gen || 0) + 1; B.state = 'connecting'; B.error = ''; B.backoff = 0; B.repaired = false; draw(); poll(B.gen);
   }
   // Pairing: the bridge hands its token to a request that carries the X-Weld-Pair header. A web page cannot send
   // that header cross-origin (the browser preflights it and the bridge refuses), so only the userscript can pair.
-  function pairBridge(cb) {
+  function pairBridge(cb, active = () => true) {
     bridgeCfg();
     if (!loopbackUrl(B.cfg.url)) return cb('The bridge URL must point to this computer (127.0.0.1 or localhost).');
     H.request({ method: 'GET', url: B.cfg.url.replace(/\/+$/, '') + '/pair', headers: { 'X-Weld-Pair': '1' }, timeout: 5000 }, (err, res) => {
+      if (!active()) return;
       if (err || !res) return cb('Cannot reach the bridge. Is it running? It can start by itself at login: see docs/DEV.md.');
       let tok = ''; try { tok = JSON.parse(res.text).token || ''; } catch (e) {}
       if (res.status !== 200 || !/^[0-9a-f]{16,128}$/i.test(tok)) return cb('The bridge did not accept pairing (HTTP ' + res.status + '). Update the bridge, or paste its token.');
@@ -29128,16 +29162,26 @@
     draw();
   }
   function poll(gen) {
-    if (!B.running || gen !== B.gen) return;   // a stale loop from before a disconnect/reconnect ends here
+    const active = () => B.running && gen === B.gen;
+    if (!active()) return;   // a stale loop from before a disconnect/reconnect ends here
+    const retry = error => {
+      B.state = 'error'; B.error = error; draw();
+      B.backoff = Math.min(15000, (B.backoff || 1000) * 2);
+      setTimeout(() => poll(gen), B.backoff);
+    };
     const live = H.isEdit() && H.live(), url = bridgeBase() + '/poll?cid=' + B.cid + '&slug=' + encodeURIComponent(H.slug() || '') + '&mode=' + (live ? 'edit' : 'view') + '&v=' + encodeURIComponent(H.version || '') + '&wait=25';
     H.request({ method: 'GET', url, timeout: 35000 }, (err, res) => {
-      if (!B.running || gen !== B.gen) return;
+      if (!active()) return;
       if (err || !res || res.status !== 200) {
         if (res && res.status === 404 && !B.repaired) {   // the bridge restarted with a new token: fetch it again
-          B.repaired = true; return pairBridge(e2 => { if (!e2) { if (B.running && gen === B.gen) poll(gen); return; } B.state = 'error'; B.error = e2; draw(); });
+          B.repaired = true;
+          return pairBridge(e2 => {
+            if (!e2) return poll(gen);
+            B.repaired = false;
+            retry(e2);
+          }, active);
         }
-        B.state = 'error'; B.error = err ? 'Cannot reach the bridge. Is it running?' : (res.status === 404 ? 'The bridge rejected the URL or token.' : 'The bridge answered HTTP ' + res.status + '.'); draw();
-        B.backoff = Math.min(15000, (B.backoff || 1000) * 2); return void setTimeout(() => poll(gen), B.backoff);
+        return retry(err || !res ? 'Cannot reach the bridge. Is it running?' : (res.status === 404 ? 'The bridge rejected the URL or token.' : 'The bridge answered HTTP ' + res.status + '.'));
       }
       B.backoff = 0; B.repaired = false; if (B.state !== 'connected') { B.state = 'connected'; B.error = ''; draw(); }
       let cmds = []; try { cmds = JSON.parse(res.text).commands || []; } catch (e) {}
@@ -29187,6 +29231,7 @@
   }
   function reviewProposal(p) { S.view = { kind: 'proposal', id: p.id, title: (p.agent || 'agent') + ' proposes a change to the ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel of ' + p.slug + (p.note ? ': ' + p.note : ''), panes: [[p.pane === 'html' ? 'HTML panel' : 'Lists panel', p.before, p.after]] }; draw(); }
   function acceptProposal(p) {
+    if (!S.view || S.view.kind !== 'proposal' || S.view.id !== p.id || p.status !== 'pending') return;
     const live = H.isEdit() ? H.live() : null;
     if (!live || p.slug !== H.slug()) return notice('Open the editor of "' + p.slug + '" to accept this.');
     const cur = p.pane === 'html' ? live.html : live.dsl;
@@ -29395,7 +29440,14 @@
     card.appendChild(E('div', { class: 'wc-label', text: v.title }));
     v.panes.forEach(p => diffBlock(card, p[0], p[1], p[2]));
     const actions = [btn('\u2190 Back', () => { S.view = null; draw(); }, { mini: true })];
-    if (v.kind === 'proposal') { const p = S.proposals.find(x => x.id === v.id); if (p && p.status === 'pending') actions.push(btn('Apply to editor', () => acceptProposal(p), { accent: true }), btn('Reject', () => rejectProposal(p))); }
+    if (v.kind === 'proposal') {
+      const p = S.proposals.find(x => x.id === v.id);
+      if (p && p.status === 'pending') {
+        const live = H.isEdit() && H.slug() === p.slug && H.live();
+        const current = live ? (p.pane === 'html' ? live.html : live.dsl) : null;
+        actions.push(btn('Apply to editor', () => acceptProposal(p), { accent: true, disabled: current == null || D.proposalState(p, current) === 'stale' }), btn('Reject', () => rejectProposal(p)));
+      }
+    }
     if (v.kind === 'folder') actions.push(btn('Apply folder copy to editor', applyFolder, { accent: true }), btn('Overwrite folder with editor', mirrorNow));
     row(card, actions); parent.appendChild(card); return true;
   }
@@ -29439,7 +29491,7 @@
       kids.push(btn('Download published copy', async () => { await seedFromPublished(slug); notice('Wrote the published copy of ' + slug + ' to the folder.'); await tick(true); }, { mini: true, title: 'Fetch the saved version from Perchance and write it to the folder.' }));
       row(parent, kids);
       row(parent, [btn('Download all files and assets (this generator)', () => downloadProject(true), { mini: true, disabled: !H.isEdit() || F.projectBusy })]);
-      note(parent, 'Saves this editor, its selected src files and readable cached assets/models to ' + slug + '/ in the master folder. Models are saved as complete files. Selecting it also enables automatic updates for this generator only.');
+      note(parent, 'Saves this editor, its selected src files and readable cached assets/models to a new snapshot under ' + slug + '/.weld-backup/snapshots/ in the master folder. Models are saved as complete files.');
       if (F.cfg.projectBackups[slug]) {
         row(parent, [btn('Pause project and asset updates (this generator)', pauseProject, { mini: true })]);
         note(parent, 'Project and asset updates are on for this generator. Checks run once a minute while its editor is visible and folder access is allowed.');
@@ -29474,7 +29526,7 @@
   }
   function proposalsSection(parent) {
     if (!S.proposals.length) return note(parent, 'Nothing yet. When an agent proposes a change it appears here with a diff.');
-    S.proposals.slice(0, 20).forEach(p => {
+    S.proposals.filter(p => p.status === 'pending').concat(S.proposals.filter(p => p.status !== 'pending')).slice(0, 20).forEach(p => {
       const live = H.isEdit() ? H.live() : null, cur = live && p.slug === H.slug() ? (p.pane === 'html' ? live.html : live.dsl) : null;
       const stale = p.status === 'pending' && cur != null && D.proposalState(p, cur) === 'stale';
       const d = H.diff(p.before, p.after);
@@ -29482,7 +29534,7 @@
         E('div', {}, [E('b', { text: p.agent }), E('span', { text: '  \u00b7  ' + p.slug + ' \u00b7 ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel \u00b7 +' + d.stats.add + ' \u2212' + d.stats.del + ' \u00b7 ' + ago(p.createdAt) }),
           E('span', { style: { marginLeft: '6px', color: p.status === 'applied' ? '#3fb950' : p.status === 'rejected' ? '#768390' : stale ? '#e5534b' : '#d29922' }, text: stale ? 'out of date' : p.status })]),
         p.note ? E('div', { style: { opacity: '0.8', fontSize: '12px' }, text: p.note }) : null,
-        p.status === 'pending' ? E('div', { class: 'wc-row', style: { gap: '6px', marginTop: '4px', flexWrap: 'wrap' } }, [btn('Review diff', () => reviewProposal(p), { mini: true, accent: !stale }), btn('Apply', () => acceptProposal(p), { mini: true, disabled: stale || !live, title: stale ? 'The editor changed since this was proposed.' : '' }), btn('Reject', () => rejectProposal(p), { mini: true })]) : null]));
+        p.status === 'pending' ? E('div', { class: 'wc-row', style: { gap: '6px', marginTop: '4px', flexWrap: 'wrap' } }, [btn('Review diff', () => reviewProposal(p), { mini: true, accent: !stale }), btn('Reject', () => rejectProposal(p), { mini: true })]) : null]));
     });
   }
   function agentsSection(parent) {
@@ -32979,12 +33031,19 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
   function group(matches) {
     return sections.map(c => Object.assign({}, c, { presets: matches.filter(p => p.category === c.id) })).filter(c => c.presets.length);
   }
+  const conciseReply = 'REPLY STYLE\nKeep explanations concise and lead with the result. Preserve complete code, exact names, error details, verification evidence and necessary caveats; brevity must never hide unfinished work.';
+  function findingsText(findings) {
+    if (!Array.isArray(findings)) return '';
+    const issues = findings.filter(f => f.severity === 'warn' || f.severity === 'error');
+    return 'WELD HEURISTIC FINDINGS (fresh live-editor analysis when this prompt was built; validate against current source)\n' +
+      (issues.length ? issues.map(f => '[' + f.severity + '] ' + f.pane + (f.line ? ' line ' + f.line : '') + ': ' + f.message + (f.hint ? '\n  Hint: ' + f.hint : '')).join('\n') : 'No warnings or errors found by Weld. This is not proof of correctness.');
+  }
   function buildPrompt(id, options) {
     const p = get(id);
     if (!p) throw new Error('Choose a valid skill first.');
     const o = options || {};
-    // Direct skills ship a complete prompt; send it whole (plus any extra instruction), no composition.
-    if (p.direct) { const extra = String(o.details || '').trim(); return p.prompt + (extra ? '\n\n' + extra : ''); }
+    // Direct skills keep the complete preset and append the options the user selected.
+    if (p.direct) return [p.prompt, String(o.details || '').trim(), o.concise ? conciseReply : '', findingsText(o.findings)].filter(Boolean).join('\n\n');
     const type = types.find(t => t.id === o.type);
     if (o.type && !type) throw new Error('Choose a known generator type.');
     if (type && p.types.length && !p.types.includes(type.id)) throw new Error('This skill does not match the selected generator type. Choose a matching skill or All generator & app types.');
@@ -32998,7 +33057,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       'CONSTRAINTS\nPreserve unrelated features, names, IDs, list references, working imports, saved data and formats. Perchance DSL is not plain JavaScript; distinguish templating from JavaScript inside scripts. Verify actual plugin APIs and current integration points rather than inventing them. Do not publish, replace providers, add paid services, expose secrets or migrate/delete user data without explicit approval. If a required detail is missing, ask a focused question before dependent work.'];
     if (p.category === 'dad') parts.splice(2, 0, 'PROJECT CONTEXT: DAD-CHAT\nThis generator should be a Dad Chat (dad-chat-v2) project. The STRUCTURE REFERENCE below is its documented file layout, chat-turn flow and Dad-native data format. Treat it as a map, not proof: confirm every file, function and window.* name in the real source before relying on it and report any difference. If the open generator is not a Dad-Chat project, say so before doing anything else. Dad-native is the master format; Tavern V2/V3 shapes are share-only exports. Where the task refers to USER DETAILS and none were given, ask one focused question instead of guessing.');
     if (type) parts.push('GENERATOR FOCUS\n' + type.title + '. This is the user-selected focus; verify the actual source supports it. Apply only relevant checks.');
-    if (o.concise) parts.push('REPLY STYLE\nKeep explanations concise and lead with the result. Preserve complete code, exact names, error details, verification evidence and necessary caveats; brevity must never hide unfinished work.');
+    if (o.concise) parts.push(conciseReply);
     if (p.refs.length) {
       const general = p.category === 'dad' ? '' : ' These summarize public conventions, not the behavior of any app version; the project own code and real sample files win, so tell the user where they differ.';
       parts.push('STRUCTURE REFERENCE\nLayout diagrams and file shapes for this task. Use them to find the right place and the right format, and confirm names against the real source.' + general + '\n\n' +
@@ -33006,11 +33065,8 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     }
     if (p.example) parts.push('WORKED EXAMPLE (shows the expected depth and format; adapt it to the real project and never copy its sample values)\n' + p.example.trim());
     if (String(o.details || '').trim()) parts.push('USER DETAILS\n' + String(o.details).trim());
-    if (Array.isArray(o.findings)) {
-      const issues = o.findings.filter(f => f.severity === 'warn' || f.severity === 'error');
-      parts.push('WELD HEURISTIC FINDINGS (fresh live-editor analysis when this prompt was built; validate against current source)\n' +
-        (issues.length ? issues.map(f => '[' + f.severity + '] ' + f.pane + (f.line ? ' line ' + f.line : '') + ': ' + f.message + (f.hint ? '\n  Hint: ' + f.hint : '')).join('\n') : 'No warnings or errors found by Weld. This is not proof of correctness.'));
-    }
+    const findings = findingsText(o.findings);
+    if (findings) parts.push(findings);
     parts.push('VERIFICATION & REPORT\nExercise the relevant preview workflows and inspect runtime/parser errors where available. Separate observed results from checks you could not run. ' +
       (p.mode === 'review' ? 'Report evidence, priority and suggested next steps.' : 'Explain what changed, why, what was actually verified and any remaining limitations. Do not claim success solely because code was written.'));
     return parts.join('\n\n');
@@ -33229,7 +33285,8 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           if (S.dirty) throw new Error('Build the prompt first to include your changed details.');
           if (!S.draft.trim()) throw new Error('Build a prompt first.');
           if (typeof H.openAI !== 'function') throw new Error('AI Helper is unavailable. Update the complete Weld userscript.');
-          H.openAI(S.draft, null); message('Loaded into the AI Helper (Tools → Model chat).');
+          if (H.openAI(S.draft, null, { append: true }) === false) throw new Error('Wait for the current AI request to finish first.');
+          message('Loaded into the AI Helper (Tools → Model chat).');
         } catch (e) { message(e.message || String(e), true); }
       } });
     wrap.appendChild(E('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } }, [send, toHelper, copy]));
@@ -33309,14 +33366,26 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     const API = opt.api, cfg = opt.config, toast = opt.toast || (() => {}), DELAY = opt.delay == null ? 1500 : opt.delay;
     const enc = opt.encode || (s => (typeof Buffer !== 'undefined' ? Buffer.from(s, 'utf8').toString('base64') : btoa(unescape(encodeURIComponent(s)))));
     const dec = opt.decode || (b => (typeof Buffer !== 'undefined' ? Buffer.from(b, 'base64').toString('utf8') : decodeURIComponent(escape(atob(b)))));
-    const S = { cache: new Map(), base: new Map(), sha: new Map(), pending: new Map(), names: new Map(), loaded: false, loading: null, timer: null, flushing: null, error: '', conflicts: 0, listeners: [], verified: '', truncated: false, hold: 0, extras: [], gql: true };
+    const S = { cache: new Map(), base: new Map(), sha: new Map(), pending: new Map(), names: new Map(), loaded: false, loading: null, timer: null, flushing: null, inFlight: 0, error: '', conflicts: 0, listeners: [], verified: '', truncated: false, hold: 0, extras: [], gql: true };
     const changed = () => S.listeners.forEach(f => { try { f(); } catch (e) { } });
     const ident = x => x.owner + '/' + x.repo + '@' + String(x.branch || 'main');
-    const c0 = () => { const x = cfg(); return x && x.token && x.owner && x.repo ? x : null; };
+    let target = null, loadingTarget = null;
     // Writes need a repo that passed the private check. If the configured repo, branch or token changes, everything read
     // from the old one is dropped (including queued edits) so it can never be written to the new one.
     function reset() { S.cache.clear(); S.base.clear(); S.sha.clear(); S.pending.clear(); S.names.clear(); S.extras = []; S.gql = true; S.loaded = false; S.verified = ''; S.truncated = false; if (S.timer) { clearTimeout(S.timer); S.timer = null; } }
-    const c = () => { const x = c0(); if (x && S.verified && S.verified !== ident(x)) reset(); return x; };
+    function c() {
+      const x = cfg(), next = x && x.token && x.owner && x.repo ? x : null;
+      if (target && next && ident(target) === ident(next) && target.token === next.token) return target;
+      if (target || next) { reset(); S.error = ''; target = next && { ...next }; }
+      return target;
+    }
+    function checkTarget(x) { if (c() !== x) throw new Error('GitHub configuration changed'); }
+    async function request(x, method, path, body) {
+      checkTarget(x);
+      const result = await API(method, path, body);
+      checkTarget(x);
+      return result;
+    }
     const base = x => '/repos/' + encodeURIComponent(x.owner) + '/' + encodeURIComponent(x.repo);
     const q = x => '?ref=' + encodeURIComponent(String(x.branch || 'main').replace(/^refs\/heads\//, ''));
     const fpath = (x, sub, name) => base(x) + '/contents/' + DIR + (sub ? '/' + sub : '') + '/' + name;
@@ -33334,26 +33403,33 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       } catch (e) { return null; }
     }
 
-    async function readFile(x, entry) {   // -> { sha, doc } | null
-      let r = await API('GET', fpath(x, '', entry.name) + q(x));
+    async function readFile(x, entry, sub = '') {   // -> { sha, doc, text } | null
+      let r = await request(x, 'GET', fpath(x, sub, entry.name) + q(x));
       if (r.status === 404) return null;
       if (r.status !== 200 || !r.json) throw new Error('GitHub answered ' + r.status + ' reading ' + entry.name);
       let text = r.json.content ? dec(String(r.json.content).replace(/\s/g, '')) : null;
-      if (text === null) { const b = await API('GET', base(x) + '/git/blobs/' + r.json.sha); if (b.status !== 200 || !b.json) throw new Error('GitHub answered ' + b.status + ' reading ' + entry.name); text = dec(String(b.json.content).replace(/\s/g, '')); }
+      if (text === null) { const b = await request(x, 'GET', base(x) + '/git/blobs/' + r.json.sha); if (b.status !== 200 || !b.json) throw new Error('GitHub answered ' + b.status + ' reading ' + entry.name); text = dec(String(b.json.content).replace(/\s/g, '')); }
       let doc = null; try { doc = JSON.parse(text); } catch (e) { }
-      return { sha: r.json.sha, doc };
+      return { sha: r.json.sha, doc, text };
     }
     // Read every file whose sha changed (all the first time); files gone from the repo are dropped unless edited here.
     async function load() {
+      if (S.flushing) { await S.flushing; return load(); }
       const x = c(); if (!x) return false;
-      if (S.loading) return S.loading;
+      if (S.loading) {
+        if (loadingTarget === x) return S.loading;
+        await S.loading;
+        return load();
+      }
+      loadingTarget = x;
       S.loading = (async () => {
         let any = false;
         try {
           if (S.verified && S.verified !== ident(x)) reset();
-          const meta = await API('GET', base(x));   // personal notes and chats are only stored in a private repo
+          const meta = await request(x, 'GET', base(x));   // personal notes and chats are only stored in a private repo
           if (meta.status === 200 && meta.json && meta.json.private !== true) { reset(); throw new Error(x.owner + '/' + x.repo + ' is a public repo, so nothing is stored in it. Use a private repo in Weld > GitHub'); }
-          const r = await API('GET', base(x) + '/contents/' + DIR + q(x));
+          if (meta.status !== 200 || !meta.json) throw new Error('GitHub answered ' + meta.status + ' checking repository visibility');
+          const r = await request(x, 'GET', base(x) + '/contents/' + DIR + q(x));
           let list = [];
           if (r.status === 200 && Array.isArray(r.json)) list = r.json.filter(e => e.type === 'file' && /\.json$/.test(e.name));
           else if (r.status !== 404) throw new Error('GitHub answered ' + r.status + ' listing ' + DIR + (r.status === 401 || r.status === 403 ? ' (check the token has Contents access to this repo)' : ''));
@@ -33365,63 +33441,92 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
             const f = await readFile(x, e);
             if (!f || !f.doc || f.doc.format !== 'weld-data' || typeof f.doc.key !== 'string' || fileName(f.doc.key) !== e.name) continue;
             const key = f.doc.key; seen.add(key);
-            S.names.set(e.name, key); S.sha.set(key, f.sha);
             if (S.pending.has(key)) continue;   // an edit made here is merged when it is written
+            S.names.set(e.name, key); S.sha.set(key, f.sha);
             const raw = JSON.stringify(f.doc.value === undefined ? null : f.doc.value);
             S.cache.set(key, raw); S.base.set(key, raw); any = true;
           }
           if (!truncated) Array.from(S.sha.keys()).forEach(k => { if (!seen.has(k) && !S.pending.has(k)) { S.sha.delete(k); S.cache.delete(k); S.base.delete(k); S.names.delete(fileName(k)); any = true; } });
           const first = !S.loaded; S.loaded = true; S.verified = ident(x); S.error = '';
           if (first) any = true;
-        } catch (e) { S.error = 'Could not read Weld data from GitHub: ' + ((e && e.message) || e); }
-        S.loading = null;
+        } catch (e) { if (c() === x) S.error = 'Could not read Weld data from GitHub: ' + ((e && e.message) || e); }
+        S.loading = null; loadingTarget = null;
         if (any) changed();
         return S.loaded;
       })();
       return S.loading;
     }
     function get(key, dflt) {
-      if (!S.cache.has(key)) return dflt;
+      if (!c() || !S.cache.has(key)) return dflt;
       const raw = S.cache.get(key); if (raw === null) return dflt;
       try { return JSON.parse(raw); } catch (e) { return dflt; }
     }
     function set(key, value) {
-      if (!c() || !S.loaded || S.verified !== ident(c())) return false;
+      const x = c();
+      if (!x || !S.loaded || S.verified !== ident(x)) return false;
       let raw = null;
       if (value !== null && value !== undefined) { try { raw = JSON.stringify(value); } catch (e) { return false; } if (raw === undefined) return false; }
       S.cache.set(key, raw); S.pending.set(key, raw);
       if (!S.timer) S.timer = setTimeout(() => { S.timer = null; flush().catch(() => { }); }, DELAY);
       return true;
     }
-    async function writeConflict(x, key, value, why) {
-      try {
-        const stamp = stampNow(), name = fileName(key).replace(/\.json$/, '') + '-' + why + '-' + stamp + '.json';
-        await API('PUT', fpath(x, 'conflicts', name), { message: 'Weld: keep a version that lost a merge (' + key + ')', content: enc(docText(key, JSON.stringify(value === undefined ? null : value))), branch: String(x.branch || 'main') });
-      } catch (e) { }
+    async function writeConflict(x, key, value) {
+      const raw = JSON.stringify(value === undefined ? null : value);
+      const hash = await gitSha(raw) || hash8(raw);
+      const name = fileName(key).replace(/\.json$/, '') + '-merged-' + hash + '.json';
+      const r = await request(x, 'PUT', fpath(x, 'conflicts', name), { message: 'Weld: keep a version that lost a merge (' + key + ')', content: enc(docText(key, raw)), branch: branchOf(x) });
+      if (r.status === 200 || r.status === 201) return;
+      if (r.status === 409 || r.status === 422) {
+        const f = await readFile(x, { name }, 'conflicts');
+        if (f && f.doc && f.doc.key === key && JSON.stringify(f.doc.value) === raw) return;
+      }
+      throw new Error('GitHub answered ' + r.status + ' archiving a conflict for ' + key);
+    }
+    function syncCache(key, sent, saved) {
+      if (!S.pending.has(key)) {
+        if (saved === null) S.cache.delete(key); else S.cache.set(key, saved);
+        return;
+      }
+      // The newer edit was based on the optimistic value, before the in-flight write merged remote changes.
+      const queued = S.pending.get(key);
+      if (queued === null || sent === null || saved === null || sent === saved) return;
+      const rebased = merge(key, JSON.parse(sent), JSON.parse(queued), JSON.parse(saved));
+      for (const value of rebased.losers) {
+        const name = fileName(key).replace(/\.json$/, '') + '-rebased-' + stampNow() + '-' + S.extras.length + '.json';
+        S.extras.push({ sub: 'conflicts', name, text: docText(key, JSON.stringify(value === undefined ? null : value)) });
+      }
+      const raw = JSON.stringify(rebased.value === undefined ? null : rebased.value);
+      S.pending.set(key, raw); S.cache.set(key, raw);
     }
     async function writeKey(x, key, raw) {
-      const name = fileName(key);
+      const name = fileName(key), sent = raw;
+      let sha = S.sha.get(key), baseRaw = S.base.get(key);
       for (let attempt = 0; attempt < 4; attempt++) {
-        const sha = S.sha.get(key);
         let r;
-        if (raw === null) { if (!sha) { S.cache.delete(key); return; } r = await API('DELETE', fpath(x, '', name), { message: 'Weld: delete ' + key, sha, branch: String(x.branch || 'main') }); }
-        else r = await API('PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(docText(key, raw)), sha: sha || undefined, branch: String(x.branch || 'main') });
+        if (raw === null) { if (!sha) { syncCache(key, sent, null); return; } r = await request(x, 'DELETE', fpath(x, '', name), { message: 'Weld: delete ' + key, sha, branch: branchOf(x) }); }
+        else r = await request(x, 'PUT', fpath(x, '', name), { message: 'Weld: update ' + key, content: enc(docText(key, raw)), sha: sha || undefined, branch: String(x.branch || 'main') });
         if (r.status === 200 || r.status === 201) {
-          if (raw === null) { S.sha.delete(key); S.cache.delete(key); S.base.delete(key); S.names.delete(name); } else { S.sha.set(key, r.json && r.json.content && r.json.content.sha); S.base.set(key, raw); S.names.set(name, key); }
+          if (raw === null) { S.sha.delete(key); S.base.delete(key); S.names.delete(name); } else { S.sha.set(key, r.json && r.json.content && r.json.content.sha); S.base.set(key, raw); S.names.set(name, key); }
+          syncCache(key, sent, raw);
           return;
         }
         if (r.status === 409 || r.status === 422 || (r.status === 404 && raw === null)) {   // the repo changed under us, or the file is new/gone
           const f = await readFile(x, { name });
-          if (!f) { S.sha.delete(key); S.base.delete(key); if (raw === null) { S.cache.delete(key); return; } continue; }   // gone in the repo: write ours as a new file
+          if (!f) {
+            sha = undefined; baseRaw = undefined;
+            if (raw === null) { S.sha.delete(key); S.base.delete(key); S.names.delete(name); syncCache(key, sent, null); return; }
+            continue;   // gone in the repo: write ours as a new file
+          }
           if (!f.doc || f.doc.key !== key) throw new Error('the file name for ' + key + ' is taken by another key; nothing was overwritten');
-          const theirsRaw = JSON.stringify(f.doc && f.doc.value !== undefined ? f.doc.value : null), baseRaw = S.base.get(key);
-          S.sha.set(key, f.sha);
-          if (raw === null) { if (theirsRaw === baseRaw) continue; S.conflicts++; raw = theirsRaw; S.cache.set(key, raw); S.base.set(key, raw); toast('A file you deleted was changed on another computer, so it was kept.', 9000); changed(); return; }
+          const theirsRaw = JSON.stringify(f.doc && f.doc.value !== undefined ? f.doc.value : null);
+          sha = f.sha;
+          if (raw === null) { if (theirsRaw === baseRaw) continue; S.sha.set(key, sha); S.conflicts++; syncCache(key, sent, theirsRaw); S.base.set(key, theirsRaw); toast('A file you deleted was changed on another computer, so it was kept.', 9000); changed(); return; }
           const m = merge(key, baseRaw === undefined ? undefined : JSON.parse(baseRaw), JSON.parse(raw), JSON.parse(theirsRaw));
-          for (const l of m.losers) await writeConflict(x, key, l, 'merged');
-          raw = JSON.stringify(m.value === undefined ? null : m.value); S.cache.set(key, raw); S.base.set(key, theirsRaw);
+          for (const l of m.losers) await writeConflict(x, key, l);
+          checkTarget(x);
+          raw = JSON.stringify(m.value === undefined ? null : m.value); baseRaw = theirsRaw;
           S.conflicts++; toast('This was also changed on another computer. Both sets of changes were merged' + (m.losers.length ? ' (the version that lost is under _weld-data/conflicts).' : '.'), 9000); changed();
-          if (raw === theirsRaw) { return; }
+          if (raw === theirsRaw) { S.sha.set(key, sha); S.base.set(key, raw); S.names.set(name, key); syncCache(key, sent, raw); return; }
           continue;
         }
         const e = new Error('GitHub answered ' + r.status + (r.json && r.json.message ? ' ' + r.json.message : '') + ' saving ' + key); e.status = r.status; throw e;
@@ -33453,7 +33558,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       const vars = { owner: x.owner, name: x.repo, ref: 'refs/heads/' + branchOf(x) }, decl = ['$owner:String!', '$name:String!', '$ref:String!'];
       let sel = 'ref(qualifiedName:$ref){target{oid}}';
       names.forEach((n, i) => { vars['e' + i] = branchOf(x) + ':' + DIR + '/' + n; decl.push('$e' + i + ':String!'); sel += ' f' + i + ':object(expression:$e' + i + '){...on Blob{oid text isBinary}}'; });
-      const r = await API('POST', '/graphql', { query: 'query(' + decl.join(',') + '){repository(owner:$owner,name:$name){' + sel + '}}', variables: vars });
+      const r = await request(x, 'POST', '/graphql', { query: 'query(' + decl.join(',') + '){repository(owner:$owner,name:$name){' + sel + '}}', variables: vars });
       const repo = gqlOk(r) && r.json.data.repository;
       if (!repo || !repo.ref || !repo.ref.target || !repo.ref.target.oid) return null;
       return { head: repo.ref.target.oid, files: names.map((n, i) => repo['f' + i] && repo['f' + i].oid ? repo['f' + i] : null) };
@@ -33464,7 +33569,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       for (let round = 0; round < 4; round++) {
         const names = batch.map(([key]) => fileName(key)), st = await readState(x, names);
         if (!st) return 'rest';
-        const adds = [], dels = [], after = [], merged = []; held.length = 0;
+        const adds = [], dels = [], after = [], merged = [], copies = extras.slice(); held.length = 0;
         for (let i = 0; i < batch.length; i++) {
           const key = batch[i][0], name = names[i], f = st.files[i], known = S.sha.get(key);
           let raw = batch[i][1], theirsRaw = null, theirsSha = f ? f.oid : null;
@@ -33485,19 +33590,19 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           if (theirsRaw !== null) {
             if (theirsRaw === raw) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); continue; }   // already there (e.g. an earlier commit landed without a reply)
             const baseRaw = S.base.get(key), m = merge(key, baseRaw === undefined ? undefined : JSON.parse(baseRaw), JSON.parse(raw), JSON.parse(theirsRaw));
-            m.losers.forEach(l => extras.push({ sub: 'conflicts', name: name.replace(/\.json$/, '') + '-merged-' + stampNow() + '-' + extras.length + '.json', text: docText(key, JSON.stringify(l === undefined ? null : l)) }));
+            m.losers.forEach(l => copies.push({ sub: 'conflicts', name: name.replace(/\.json$/, '') + '-merged-' + stampNow() + '-' + copies.length + '.json', text: docText(key, JSON.stringify(l === undefined ? null : l)) }));
             raw = JSON.stringify(m.value === undefined ? null : m.value); merged.push(m.losers.length ? 'lost' : 'merged');
             if (raw === theirsRaw) { after.push({ key, name, keep: theirsRaw, sha: theirsSha }); continue; }
           }
           const text = docText(key, raw);
           adds.push({ path: DIR + '/' + name, contents: enc(text) }); after.push({ key, name, raw, text });
         }
-        extras.forEach(e => adds.push({ path: DIR + '/' + e.sub + '/' + e.name, contents: enc(e.text) }));
+        copies.forEach(e => adds.push({ path: DIR + '/' + e.sub + '/' + e.name, contents: enc(e.text) }));
         if (adds.length || dels.length) {
           const keys = batch.map(([k]) => k), headline = 'Weld: save ' + (keys.length === 1 ? keys[0] : keys.length + ' items (' + keys.slice(0, 3).join(', ') + (keys.length > 3 ? ', ...' : '') + ')');
           const input = { branch: { repositoryNameWithOwner: x.owner + '/' + x.repo, branchName: branchOf(x) }, message: { headline }, expectedHeadOid: st.head, fileChanges: { additions: adds } };
           if (dels.length) input.fileChanges.deletions = dels;
-          const r = await API('POST', '/graphql', { query: 'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', variables: { input } });
+          const r = await request(x, 'POST', '/graphql', { query: 'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', variables: { input } });
           if (!(gqlOk(r) && r.json.data.createCommitOnBranch && r.json.data.createCommitOnBranch.commit)) {
             const why = (r && r.json && r.json.errors && r.json.errors.map(e => e.message).join('; ')) || (r && r.error) || ('HTTP ' + (r && r.status));
             if (r && r.status === 200 && /expected branch to point to|but it did not|expectedHeadOid/i.test(why)) continue;   // moved: re-read, re-merge
@@ -33505,13 +33610,15 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
             throw new Error('GitHub did not answer the save (' + why + ')');   // may have landed: the next cycle's read sorts it out
           }
         }
+        const sent = new Map(batch);
         for (const a of after) {   // applied only once the commit is in
-          if (a.gone) { S.sha.delete(a.key); S.base.delete(a.key); S.names.delete(a.name); if (!S.pending.has(a.key)) S.cache.delete(a.key); continue; }
+          if (a.gone) { S.sha.delete(a.key); S.base.delete(a.key); S.names.delete(a.name); syncCache(a.key, sent.get(a.key), null); continue; }
           const raw = a.keep !== undefined ? a.keep : a.raw;
           S.base.set(a.key, raw); S.names.set(a.name, a.key);
           const sha = a.keep !== undefined ? a.sha : await gitSha(a.text);
+          checkTarget(x);
           if (sha) S.sha.set(a.key, sha); else S.sha.delete(a.key);
-          if (!S.pending.has(a.key)) S.cache.set(a.key, raw);   // a newer edit made during the save stays
+          syncCache(a.key, sent.get(a.key), raw);
         }
         extras.length = 0;
         if (merged.length) {
@@ -33525,23 +33632,30 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       throw new Error('it kept changing on GitHub. Weld retries on the next save');
     }
     async function restBatch(x, batch, extras) {
-      for (const e of extras.splice(0)) {
-        const r = await API('PUT', fpath(x, e.sub, e.name), { message: 'Weld: keep a copy (' + e.sub + ')', content: enc(e.text), branch: branchOf(x) });
-        if (r.status !== 200 && r.status !== 201) { extras.push(e); throw new Error('GitHub answered ' + r.status + ' saving ' + e.sub + '/' + e.name); }
+      while (extras.length) {
+        const e = extras[0];
+        const r = await request(x, 'PUT', fpath(x, e.sub, e.name), { message: 'Weld: keep a copy (' + e.sub + ')', content: enc(e.text), branch: branchOf(x) });
+        if (r.status !== 200 && r.status !== 201) {
+          const saved = r.status === 409 || r.status === 422 ? await readFile(x, e, e.sub) : null;
+          if (!saved || saved.text !== e.text) throw new Error('GitHub answered ' + r.status + ' saving ' + e.sub + '/' + e.name);
+        }
+        extras.shift();
       }
-      for (let i = 0; i < batch.length; i++) {
-        const [key, raw] = batch[i];
-        try { await writeKey(x, key, raw); }
-        catch (e) { batch.slice(i).forEach(([k, v]) => { if (!S.pending.has(k)) S.pending.set(k, S.cache.has(k) ? S.cache.get(k) : v); }); throw e; }
+      while (batch.length) {
+        const [key, raw] = batch[0];
+        await writeKey(x, key, raw);
+        batch.shift();
       }
     }
     async function flush() {
       if (S.hold) return;   // kept in pending; release() sends them
       if (S.flushing) { await S.flushing; if ((S.pending.size || S.extras.length) && !S.timer && !S.hold) return flush(); return; }
+      if (S.loading) { await S.loading; return flush(); }
       S.flushing = (async () => {
         const x = c(); if (!x || !S.loaded || S.verified !== ident(x)) return;
         while ((S.pending.size || S.extras.length) && !S.hold) {
           const batch = takeBatch(), extras = S.extras.splice(0);
+          S.inFlight = batch.length + extras.length;
           try {
             if (!S.gql || (await commitBatch(x, batch, extras)) === 'rest') { S.gql = false; held.length = 0; await restBatch(x, batch, extras); }
             S.error = '';
@@ -33551,11 +33665,12 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
               held.length = 0; break;
             }
           } catch (e) {
+            if (c() !== x) break;
             batch.forEach(([k, v]) => { if (!S.pending.has(k)) S.pending.set(k, S.cache.has(k) ? S.cache.get(k) : v); });
             S.extras = extras.concat(S.extras);
             S.error = 'Could not save to GitHub: ' + ((e && e.message) || e) + '. Weld retries on the next save.'; try { toast(S.error, 9000); } catch (z) { }
             break;
-          }
+          } finally { S.inFlight = 0; }
         }
       })();
       try { await S.flushing; } finally { S.flushing = null; }
@@ -33576,6 +33691,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       }
       if (S.timer) { clearTimeout(S.timer); S.timer = null; }
       try { await flush(); } catch (e) { }
+      if (c() !== x) return new Map();
       for (const [key, r] of out) {
         if (r === 'moved' && S.pending.has(key)) out.set(key, null);
         if (r === 'filed' && S.extras.indexOf(filed.get(key)) !== -1) out.set(key, null);
@@ -33589,7 +33705,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
       return S.loaded ? 'Saved in GitHub: ' + x.owner + '/' + x.repo + '/' + DIR : 'Loading from GitHub...';
     }
     return { get, set, load, flush, importLegacy, importLegacyMany, status, hold, release, held: () => S.hold > 0, ready: () => !!c() && S.loaded, configured: () => !!c(), keys: () => Array.from(S.cache.keys()).filter(k => S.cache.get(k) !== null),
-      pending: () => S.pending.size + S.extras.length, truncated: () => S.truncated, onChange: f => { S.listeners.push(f); }, _state: S };
+      pending: () => S.pending.size + S.extras.length + S.inFlight, truncated: () => S.truncated, onChange: f => { S.listeners.push(f); }, _state: S };
   }
   return { create, merge, fileName, DIR, canon };
 });
@@ -34983,6 +35099,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     }
     if (op === 'inventory') {
       const entries = [], unavailable = [];
+      let unreadable = 0;
       if (typeof caches === 'undefined') unavailable.push('Cache Storage unavailable');
       else {
         for (const name of await caches.keys()) {
@@ -34990,13 +35107,16 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
           for (const req of await cache.keys()) {
             if (!staticUrl(req.url) || req.method !== 'GET' || req.headers.has('authorization')) continue;
             const res = await cache.match(req);
-            if (!res || !res.ok || res.type === 'opaque') throw new Error('Cached asset unreadable');
-            const blob = await res.blob();
-            entries.push({ kind: 'cache', cache: name, url: req.url, size: blob.size,
-              version: res.headers.get('etag') || res.headers.get('last-modified') || '' });
+            if (!res || !res.ok || res.type === 'opaque') { unreadable++; continue; }
+            try {
+              const blob = await res.blob();
+              entries.push({ kind: 'cache', cache: name, url: req.url, size: blob.size,
+                version: res.headers.get('etag') || res.headers.get('last-modified') || '' });
+            } catch (e) { unreadable++; }
           }
         }
       }
+      if (unreadable) unavailable.push(unreadable + ' cached asset(s) unreadable');
       // Perchance's on-device GGUF runtime uses browser-model in origin-private storage.
       if (!navigator.storage || !navigator.storage.getDirectory) unavailable.push('OPFS unavailable');
       else {
@@ -35169,9 +35289,12 @@ for rec in m['files']:
     }
     return offset === file.size;
   }
-  async function save({ root, slug, backup, crypto, overwrite = false, active = () => true, progress = () => {} }) {
+  async function save({ root, slug, backup, crypto, overwrite = false, snapshot = false, active = () => true, progress = () => {} }) {
     if (!/^[a-z0-9][a-z0-9_-]*$/i.test(slug)) throw new Error('Unsafe generator name');
-    const prefix = slug + '/', manifestPath = prefix + MANIFEST;
+    const prefix = slug + '/';
+    const snapshotPath = snapshot ? prefix + '.weld-backup/snapshots/' + new Date().toISOString().replace(/[:.]/g, '-') + '-' + crypto.randomUUID() : '';
+    const diskPath = path => snapshotPath ? snapshotPath + '/' + path.slice(prefix.length) : path;
+    const manifestPath = diskPath(prefix + MANIFEST);
     const previousFile = await existing(root, manifestPath);
     let previous = null;
     if (previousFile) {
@@ -35203,12 +35326,13 @@ for rec in m['files']:
       const content = source.read ? await source.read() : source.content;
       return source.encoding === 'base64' ? Uint8Array.from(atob(content), c => c.charCodeAt(0)) : new TextEncoder().encode(content);
     }
-    const metadata = record => ({ path: record.path, kind: record.kind, url: record.url, originalPath: record.originalPath, size: 0, parts: [] });
+    const metadata = record => ({ path: snapshotPath ? record.path.slice(prefix.length) : record.path, kind: record.kind, url: record.url, originalPath: record.originalPath, size: 0, parts: [] });
     check();
     for (const [index, record] of records.entries()) {
       if (!B.safePath(record.path) || !record.path.startsWith(prefix)) throw new Error('Backup file leaves the selected generator folder');
       check(); progress(index + 1, records.length);
-      const before = await existing(root, record.path);
+      const path = diskPath(record.path);
+      const before = await existing(root, path);
       const old = prior.get(record.path);
       let scanned = null;
       if (!overwrite && old && before) {
@@ -35224,7 +35348,7 @@ for rec in m['files']:
           throw new Error('Computer copy changed: ' + record.path + '. Download manually to replace it.');
         }
       }
-      const target = await fileHandle(root, record.path, true), stream = await target.createWritable();
+      const target = await fileHandle(root, path, true), stream = await target.createWritable();
       const next = metadata(record);
       let closed = false;
       try {
@@ -35249,7 +35373,7 @@ for rec in m['files']:
       try { await stream.write(text); check(); await stream.close(); }
       catch (e) { await stream.abort().catch(() => {}); throw e; }
     }
-    return { written, files: manifest.files.length, bytes: backup.bytes, unavailable: manifest.unavailable };
+    return { written, files: manifest.files.length, bytes: backup.bytes, unavailable: manifest.unavailable, snapshotPath };
   }
   const api = { save };
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -35363,7 +35487,7 @@ for rec in m['files']:
     if (!Number.isFinite(v)) return DEFAULT_ROUNDS;
     return Math.max(1, Math.min(MAX_ROUNDS_CAP, v));
   }
-  const slug = s => str(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'agent';
+  const slug = s => str(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-$/, '') || 'agent';
 
   // Built-in agent templates. Each is a role (system prompt) + a default goal + a tool subset.
   const DEFAULT_AGENTS = [
@@ -35467,6 +35591,7 @@ for rec in m['files']:
 
   // Module-level so the tab survives re-render (selection, transcript, a running job).
   const S = { selectedId: null, input: '', run: null, editing: null };
+  let mount = null;
 
   function storedAgents() { const v = H.get(AGENTS_KEY, []); return Array.isArray(v) ? v : []; }
   function allAgents() { return A.mergeAgents(storedAgents()); }
@@ -35478,6 +35603,7 @@ for rec in m['files']:
     const agents = allAgents();
     if (!S.selectedId || !agents.some(a => a.id === S.selectedId)) S.selectedId = agents[0] ? agents[0].id : null;
     const wrap = E('div', { id: 'wc-agents-body' });
+    mount = wrap;
 
     wrap.appendChild(E('h2', { text: 'Agents', style: { margin: '0 0 8px', fontSize: '20px' } }));
     wrap.appendChild(note('Give an agent a job on the current generator. It uses your AI model to look things up (read-only) and report back. Agents never change a generator — they investigate and advise.'));
@@ -35539,9 +35665,11 @@ for rec in m['files']:
     box.appendChild(input);
 
     const running = !!(S.run && S.run.agentId === agent.id && S.run.busy);
-    const runBtn = E('button', { type: 'button', class: 'wc-btn wc-primary', text: running ? 'Running…' : 'Run agent', disabled: running ? '' : undefined,
+    const runBtn = E('button', { type: 'button', class: 'wc-btn wc-primary', text: running ? 'Running…' : 'Run agent',
       onclick: () => startRun(parent, agent) });
-    const stopBtn = E('button', { type: 'button', class: 'wc-btn', text: 'Stop', disabled: running ? undefined : '', onclick: () => stopRun(parent) });
+    const stopBtn = E('button', { type: 'button', class: 'wc-btn', text: 'Stop', onclick: () => stopRun(parent) });
+    runBtn.disabled = running;
+    stopBtn.disabled = !running;
     box.appendChild(E('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } }, [runBtn, stopBtn]));
 
     box.appendChild(buildTranscript(agent));
@@ -35569,7 +35697,11 @@ for rec in m['files']:
     return t;
   }
 
-  function refreshTranscript(parent) {
+  const activeParent = () => mount && mount.isConnected !== false && mount.parentNode;
+
+  function refreshTranscript() {
+    const parent = activeParent();
+    if (!parent) return;
     const old = parent.querySelector && parent.querySelector('#wc-agent-transcript');
     const agent = allAgents().find(a => a.id === S.selectedId);
     if (!old || !agent) { render(parent); return; }
@@ -35581,7 +35713,7 @@ for rec in m['files']:
     if (S.run && S.run.busy) return;
     const project = currentProject();
     if (!project) { S.run = { agentId: agent.id, busy: false, steps: [], reply: '', error: 'Open a generator first — there is nothing for the agent to read.', status: '' }; render(parent); return; }
-    const toolbox = D.makeToolbox(() => currentProject());
+    const toolbox = D.makeToolbox(() => project);
     const run = { agentId: agent.id, busy: true, cancelled: false, abort: null, steps: [], reply: '', error: '', exhausted: false, status: 'Thinking…' };
     S.run = run;
     const ask = (system, user) => {
@@ -35593,13 +35725,15 @@ for rec in m['files']:
     A.runAgent(agent, {
       ask: ask, toolbox: toolbox, input: S.input,
       isCancelled: () => run.cancelled,
-      onStep: (step) => { if (run.cancelled) return; run.steps.push(step); run.status = 'Thinking…'; refreshTranscript(parent); }
+      onStep: (step) => { if (run.cancelled) return; run.steps.push(step); run.status = 'Thinking…'; refreshTranscript(); }
     }).then(r => {
+      if (S.run !== run || run.cancelled) return;
       run.busy = false; run.reply = (r && r.reply) || '(no answer)'; run.exhausted = !!(r && r.exhausted); run.status = '';
-      render(parent);
+      const active = activeParent(); if (active) render(active);
     }, e => {
+      if (S.run !== run || run.cancelled) return;
       run.busy = false; run.error = (e && e.message) || String(e); run.status = '';
-      render(parent);
+      const active = activeParent(); if (active) render(active);
     });
   }
 
@@ -35653,6 +35787,14 @@ for rec in m['files']:
         const v = A.validateAgent(draft);
         if (!v.ok) { msg.textContent = v.error; return; }
         const normalized = A.normalizeAgent(draft);
+        if (!draft.id) {
+          const used = new Set(allAgents().map(a => a.id));
+          const base = normalized.id;
+          for (let n = 2; used.has(normalized.id); n++) {
+            const suffix = '-' + n;
+            normalized.id = base.slice(0, 40 - suffix.length).replace(/-$/, '') + suffix;
+          }
+        }
         const customs = storedAgents().filter(a => A.normalizeAgent(a).id !== normalized.id);
         customs.push(normalized);
         if (saveCustom(customs) === false) { msg.textContent = 'Could not save — browser storage may be full.'; return; }
@@ -35803,7 +35945,7 @@ for rec in m['files']:
 
   function renderNode(node, depth, into) {
     if (!C.isFolder(node)) { into.appendChild(leafRow(node, depth)); return; }
-    const open = expandedSet().has(node.id);
+    const open = !!S.query.trim() || expandedSet().has(node.id);
     into.appendChild(folderRow(node, depth, () => { toggle(node.id); }, open));
     if (node.note && open && depth === 0) into.appendChild(E('div', { class: 'wc-section-note', style: { paddingLeft: ((depth + 1) * 16 + 8) + 'px', margin: '0 0 4px' }, text: node.note }));
     if (open) node.children.forEach(c => renderNode(c, depth + 1, into));
@@ -35823,21 +35965,22 @@ for rec in m['files']:
 
     const search = E('input', { type: 'search', placeholder: 'Filter snippets…', 'aria-label': 'Filter', style: { width: '100%', boxSizing: 'border-box', border: '1px solid var(--wc-line,#555)', borderRadius: '8px', padding: '9px', background: 'var(--wc-input,rgba(0,0,0,.18))', color: 'inherit', font: 'inherit', margin: '10px 0 8px' } });
     search.value = S.query;
-    search.addEventListener('input', () => { S.query = search.value; render(parent); });
+    search.addEventListener('input', () => { S.query = search.value; renderTree(treeEl); });
     wrap.appendChild(search);
 
     const treeEl = E('div', { 'aria-label': 'Snippets and skills tree', style: { border: '1px solid var(--wc-line,#555)', borderRadius: '10px', padding: '6px', maxHeight: '460px', overflow: 'auto' } });
-    const root = S.query.trim() ? C.search(S.query) : C.tree();
-    // When filtering, force every surviving folder open so matches are visible.
-    if (S.query.trim()) { const all = C.walk(root).filter(C.isFolder).map(f => f.id); S.expanded = new Set(all); }
-    if (!root.children.length) treeEl.appendChild(note('No snippets or skills match “' + S.query + '”.'));
-    else root.children.forEach(f => renderNode(f, 0, treeEl));
+    renderTree(treeEl);
     wrap.appendChild(treeEl);
 
     if (!H.slug || !H.isEdit || !H.isEdit()) wrap.appendChild(note('Open a generator’s #edit page to insert snippets at the cursor.'));
     parent.appendChild(wrap);
-    // Restore default expansion after a filter is cleared.
-    if (!S.query.trim() && S.expanded && S.expanded.size === 0) S.expanded = defaultExpanded();
+  }
+
+  function renderTree(treeEl) {
+    while (treeEl.firstChild) treeEl.removeChild(treeEl.firstChild);
+    const root = S.query.trim() ? C.search(S.query) : C.tree();
+    if (!root.children.length) treeEl.appendChild(note('No snippets match “' + S.query + '”.'));
+    else root.children.forEach(f => renderNode(f, 0, treeEl));
   }
 
   window.weldSnippets = { render };

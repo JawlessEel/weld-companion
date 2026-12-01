@@ -35,11 +35,19 @@ const literal = src.slice(from + '  window.weldProjectHost = '.length, to + 4);
 
 // Evaluate the literal with every free name resolved to a stub (and a few real ones).
 const calls = [];
+const workspace = { prompt: 'unsent draft', context: 'none', busy: false };
+const paneWrites = [];
+let htmlView = null;
+let failHtml = false;
 const real = {
   Promise, Object, Array, JSON, String, Number, Error, Math, Date, Blob: class { constructor(p, o) { this.parts = p; this.type = o && o.type; } },
   ghToken: () => 'tok', ghCfg: () => ({ owner: 'me', repo: 'weld', branch: 'main' }), ghResolve: s => ({ cfg: { slug: s } }),
   ghApi: (m, p, t, b, cb) => { calls.push([m, p, t]); cb(null, 200, { ok: true }); }, ghFetch: (u, cb) => cb(null, 'text'),
-  downloadBlob: (n, b) => calls.push(['download', n, b.type, b.parts.length])
+  downloadBlob: (n, b) => calls.push(['download', n, b.type, b.parts.length]),
+  AI_WORKSPACE: workspace, openWindow: tab => calls.push(['open', tab]),
+  dslView: () => 'dsl', htmlView: () => htmlView, isCmView: Boolean,
+  viewText: () => 'previous lists',
+  viewSet: (pane, text) => { paneWrites.push([pane, text]); return !(pane === 'html' && failHtml); }, setTimeout: () => {}
 };
 const stub = function () {};
 const scope = new Proxy(real, { has: () => true, get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : stub) });
@@ -74,6 +82,16 @@ assert.deepEqual(missing, [], 'host members used by src/ but missing: ' + missin
   assert.ok(typeof H.backup.pageHtml === 'function' && typeof H.backup.published === 'function' && typeof H.backup.hasSrc === 'function');
   H.backup.download('x.zip', [new Uint8Array(1), new Uint8Array(2)], 'application/zip');
   assert.deepEqual(calls.at(-1), ['download', 'x.zip', 'application/zip', 2]);
+  assert.equal(H.apply('lists', '<p>HTML</p>'), false);
+  assert.deepEqual(paneWrites, [], 'required HTML pane is checked before applying either pane');
+  assert.equal(H.apply('lists', null), true); assert.deepEqual(paneWrites, [['dsl', 'lists']]);
+  htmlView = 'html'; H.apply('new lists', 'new HTML'); assert.deepEqual(paneWrites.slice(-2), [['dsl', 'new lists'], ['html', 'new HTML']]);
+  failHtml = true; assert.equal(H.apply('new lists', 'new HTML'), false);
+  assert.deepEqual(paneWrites.at(-1), ['dsl', 'previous lists'], 'a second-pane failure restores the first pane');
+  assert.equal(H.openAI('skill prompt', null, { append: true }), true);
+  H.openAI('skill prompt', null, { append: true }); assert.equal(workspace.prompt, 'unsent draft\n\nskill prompt');
+  workspace.busy = true; assert.equal(H.openAI('busy prompt', null, { append: true }), false);
+  assert.equal(workspace.prompt, 'unsent draft\n\nskill prompt');
 
   // The working-copy zip opens in a standard unzip tool, byte for byte.
   const bin = Uint8Array.from({ length: 70000 }, (_, i) => (i * 7) % 256);

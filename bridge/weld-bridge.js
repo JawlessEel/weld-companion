@@ -50,11 +50,10 @@ function createBridge(options) {
 
   // ---------------------------------------------------------------- weld clients
   function liveClients() { const now = Date.now(); return Array.from(clients.values()).filter(c => now - c.lastSeen < clientTtl).sort((a, b) => b.lastSeen - a.lastSeen); }
-  function pickClient(tab) {
+  function pickClient(tab, tabId) {
     const live = liveClients();
-    if (tab) return live.find(c => c.slug === tab) || null;
-    // Poll order is not focus order. Never silently send a command to another generator.
-    return new Set(live.map(c => c.slug)).size === 1 ? live[0] : null;
+    const matches = live.filter(c => (!tab || c.slug === tab) && (!tabId || c.cid === tabId));
+    return matches.length === 1 ? matches[0] : null;
   }
   function touch(info) {
     let c = clients.get(info.cid);
@@ -65,7 +64,12 @@ function createBridge(options) {
   function dispatch(client, tool, args, ms) {
     return new Promise(resolve => {
       const id = 'c' + (++counter) + '-' + crypto.randomBytes(4).toString('hex');
-      const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, error: 'Weld did not answer in time. Is the generator tab still open and visible?' }); }, ms);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        const queued = client.queue.findIndex(cmd => cmd.id === id);
+        if (queued !== -1) client.queue.splice(queued, 1);
+        resolve({ ok: false, error: 'Weld did not answer in time. Is the generator tab still open and visible?' });
+      }, ms);
       pending.set(id, { resolve, timer, cid: client.cid });
       if (client.queue.length >= 50) { clearTimeout(timer); pending.delete(id); return resolve({ ok: false, error: 'Too many requests are waiting for Weld.' }); }
       const cmd = { id, tool, args };
@@ -78,7 +82,8 @@ function createBridge(options) {
   function mcpTool(t) {
     const routed = t.name !== 'weld_status' && t.name !== 'weld_get_primer';
     const schema = routed ? Object.assign({}, t.inputSchema, { properties: Object.assign({}, t.inputSchema.properties, {
-      tab: { type: 'string', description: 'Generator name from weld_status. Required when multiple generators are connected.' }
+      tab: { type: 'string', description: 'Generator name from weld_status, when it identifies a single tab.' },
+      tabId: { type: 'string', description: 'Exact browser tab ID from weld_status. Use when multiple tabs share a generator.' }
     }) }) : t.inputSchema;
     return { name: t.name, description: t.description, inputSchema: schema,
       annotations: { title: t.name.replace(/^weld_/, '').replace(/_/g, ' '), readOnlyHint: !!t.readOnly, destructiveHint: false, idempotentHint: !!t.readOnly, openWorldHint: false } };
@@ -90,7 +95,7 @@ function createBridge(options) {
   }
   function statusReport() {
     const live = liveClients();
-    return { bridge: VERSION, connected: live.length > 0, tabs: live.map(c => ({ generator: c.slug, editor: c.mode === 'edit' ? 'open (proposals can be made)' : 'closed (read-only)', weld: c.version, last_seen_seconds_ago: Math.round((Date.now() - c.lastSeen) / 1000) })),
+    return { bridge: VERSION, connected: live.length > 0, tabs: live.map(c => ({ generator: c.slug, tabId: c.cid, editor: c.mode === 'edit' ? 'open (proposals can be made)' : 'closed (read-only)', weld: c.version, last_seen_seconds_ago: Math.round((Date.now() - c.lastSeen) / 1000) })),
       hint: live.length ? undefined : 'Open the generator in your browser, open the Weld drawer, go to the Dev tab and press Connect.' };
   }
   async function callTool(name, args, session) {
@@ -100,10 +105,16 @@ function createBridge(options) {
     if (name === 'weld_get_primer') return textResult(Dev.PRIMER);
     if (name === 'weld_status') return textResult(statusReport());
     const tab = typeof args.tab === 'string' ? args.tab : '';
-    const client = pickClient(tab);
-    if (!tab && !client && liveClients().length) return textResult('Several Weld generators are connected. Call weld_status and pass the intended generator name in the tab argument. ' + JSON.stringify(statusReport()), true);
-    if (!client) return textResult(tab ? 'No connected Weld tab has "' + tab + '" open. ' + JSON.stringify(statusReport()) : 'Weld is not connected. ' + JSON.stringify(statusReport()), true);
-    const send = Object.assign({}, args); delete send.tab; delete send._agent;   // the agent name comes from the MCP session, never from the caller
+    const tabId = typeof args.tabId === 'string' ? args.tabId : '';
+    const client = pickClient(tab, tabId);
+    if (!client) {
+      const status = statusReport();
+      const matches = status.tabs.filter(c => (!tab || c.generator === tab) && (!tabId || c.tabId === tabId));
+      const reason = matches.length > 1 ? 'Several Weld tabs match. Call weld_status and pass the intended tabId.' :
+        tab || tabId ? 'No connected Weld tab matches the requested generator or tabId.' : 'Weld is not connected.';
+      return textResult(reason + ' ' + JSON.stringify(status), true);
+    }
+    const send = Object.assign({}, args); delete send.tab; delete send.tabId; delete send._agent;   // the agent name comes from the MCP session, never from the caller
     if (name === 'weld_propose_edit') send._agent = (session && session.clientInfo && String(session.clientInfo.name || '').slice(0, 60)) || 'agent';
     const reply = await dispatch(client, name, send, toolMs[name] || toolMs.default);
     return reply.ok ? textResult(reply.result === undefined ? 'ok' : reply.result) : textResult(reply.error || 'Failed', true);

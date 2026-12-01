@@ -210,18 +210,27 @@
     notice('Wrote the editor to the folder.'); await tick(true);
   }
   async function applyFolder() {
-    const slug = H.slug(), live = H.isEdit() ? H.live() : null;
-    if (!live || live.dsl == null) return notice('Open the generator\u2019s editor first.');
-    const disk = await readPair(slug); if (!disk) return notice('No folder copy of this generator yet.');
+    const review = S.view;
+    if (!review || review.kind !== 'folder') return showFolderDiff();
+    const { slug, revision } = review;
+    const disk = await readPair(slug), live = H.slug() === slug && H.isEdit() && H.live();
+    if (S.view !== review) return;
+    if (F.revision !== revision || !disk || !live || live.dsl == null || !samePanels(disk, review.disk) || !samePanels(live, review.live)) {
+      S.view = null; notice('The editor or folder copy changed. Review the current diff before applying.'); draw(); return;
+    }
     if (!window.confirm('Replace the editor with the folder copy of "' + slug + '"?\n\nCtrl+Z undoes it, and you still press Save in Perchance.')) return;
-    const ok = H.applyPane('dsl', disk.dsl) && (disk.html == null || H.applyPane('html', disk.html));
+    const ok = H.slug() === slug && H.isEdit() && H.apply(disk.dsl, disk.html);
     if (ok) { await kvSet(folderBaseKey(slug), { dsl: disk.dsl, html: disk.html }); notice('Applied the folder copy. Review it, then Save.'); } else notice('Could not write to the editor.');
     S.view = null; await tick(true);
   }
+  function samePanels(a, b) { return norm(a.dsl) === norm(b.dsl) && (a.html == null ? null : norm(a.html)) === (b.html == null ? null : norm(b.html)); }
   async function showFolderDiff() {
-    const slug = H.slug(), live = H.isEdit() ? H.live() : null, disk = await readPair(slug);
-    if (!live || !disk) return notice('Both an open editor and a folder copy are needed to compare.');
-    S.view = { kind: 'folder', title: 'Editor \u2192 folder copy of ' + slug + ' (\u2212 only in the editor, + only in the folder)',
+    await refreshMasterFolder();
+    const slug = H.slug(), revision = F.revision, disk = await readPair(slug);
+    const live = H.slug() === slug && H.isEdit() && H.live();
+    if (F.revision !== revision || !live || live.dsl == null || !disk) return notice('Both an open editor and a folder copy are needed to compare.');
+    S.view = { kind: 'folder', slug, revision, live: { dsl: live.dsl, html: live.html }, disk,
+      title: 'Editor \u2192 folder copy of ' + slug + ' (\u2212 only in the editor, + only in the folder)',
       panes: [['Lists panel', norm(live.dsl), disk.dsl], ['HTML panel', norm(live.html || ''), disk.html == null ? norm(live.html || '') : disk.html]] };
     draw();
   }
@@ -251,7 +260,7 @@
     if (!D.safeSlug(slug) || !live || live.dsl == null) return notice('Open this generator\u2019s editor first.');
     if (!H.backup || !window.WeldLocalBackup) return notice('The project backup module is unavailable.');
     if (!F.handle || F.perm !== 'granted') return notice('Choose the computer save folder and allow access first.');
-    if (manual && !window.confirm('Download all project files and readable cached assets/models for "' + slug + '" into its folder in ' + F.name + '?\n\nThis uses the current editor and selected draft. Existing matching files are replaced. Automatic updates are then enabled ONLY for this generator while its editor is visible. Private chat data, credentials, HTTP cache and other origins are excluded.')) return;
+    if (manual && !window.confirm('Download all project files and readable cached assets/models for "' + slug + '" into a new snapshot in ' + F.name + '?\n\nThis uses the current editor and selected draft. Private chat data, credentials, HTTP cache and other origins are excluded.')) return;
     F.projectBusy = true; F.projectError = ''; F.projectSlug = slug; F.projectCheck = Date.now();
     F.projectStatus = 'Reading project and cached assets\u2026'; draw();
     const handle = F.handle, revision = F.revision, cancel = F.projectCancel;
@@ -263,14 +272,14 @@
     const run = async () => {
       if (!active()) throw new Error('Local project download paused or location changed');
       const backup = await H.backup.collect(slug, D.folderPaths(slug), live, !manual);
-      const result = await window.WeldLocalBackup.save({ root: handle, slug, backup, crypto: H.backup.crypto, overwrite: manual, active,
+      const result = await window.WeldLocalBackup.save({ root: handle, slug, backup, crypto: H.backup.crypto, snapshot: manual, active,
         progress: (n, total) => { F.projectStatus = 'Saving project files and assets ' + n + '/' + total; draw(); } });
-      if (!active()) throw new Error('Local project download paused or location changed');
       const p = paths(slug), canonical = D.folderPaths(slug);
-      if (p.dsl === canonical.dsl && p.html === canonical.html) await kvSet(folderBaseKey(slug), { dsl: norm(live.dsl), html: norm(live.html || '') });
+      if (!manual && p.dsl === canonical.dsl && p.html === canonical.html) await kvSet(folderBaseKey(slug), { dsl: norm(live.dsl), html: norm(live.html || '') });
       F.projectStatus = 'Saved ' + result.files + ' files (' + (result.bytes / 1048576).toFixed(1) + ' MiB); ' + result.written + ' updated.' +
+        (result.snapshotPath ? ' Snapshot: ' + result.snapshotPath : '') +
         (result.unavailable.length ? ' Unavailable: ' + result.unavailable.join('; ') : '');
-      if (manual) notice('Downloaded ' + slug + '. Automatic project and asset updates are on for this generator only.');
+      if (manual) notice('Downloaded a project snapshot for ' + slug + '.');
     };
     try {
       const locks = win().navigator && win().navigator.locks;
@@ -316,14 +325,15 @@
         startBridge();
       });
     }
-    B.running = true; B.gen = (B.gen || 0) + 1; B.state = 'connecting'; B.error = ''; B.backoff = 0; draw(); poll(B.gen);
+    B.running = true; B.gen = (B.gen || 0) + 1; B.state = 'connecting'; B.error = ''; B.backoff = 0; B.repaired = false; draw(); poll(B.gen);
   }
   // Pairing: the bridge hands its token to a request that carries the X-Weld-Pair header. A web page cannot send
   // that header cross-origin (the browser preflights it and the bridge refuses), so only the userscript can pair.
-  function pairBridge(cb) {
+  function pairBridge(cb, active = () => true) {
     bridgeCfg();
     if (!loopbackUrl(B.cfg.url)) return cb('The bridge URL must point to this computer (127.0.0.1 or localhost).');
     H.request({ method: 'GET', url: B.cfg.url.replace(/\/+$/, '') + '/pair', headers: { 'X-Weld-Pair': '1' }, timeout: 5000 }, (err, res) => {
+      if (!active()) return;
       if (err || !res) return cb('Cannot reach the bridge. Is it running? It can start by itself at login: see docs/DEV.md.');
       let tok = ''; try { tok = JSON.parse(res.text).token || ''; } catch (e) {}
       if (res.status !== 200 || !/^[0-9a-f]{16,128}$/i.test(tok)) return cb('The bridge did not accept pairing (HTTP ' + res.status + '). Update the bridge, or paste its token.');
@@ -340,16 +350,26 @@
     draw();
   }
   function poll(gen) {
-    if (!B.running || gen !== B.gen) return;   // a stale loop from before a disconnect/reconnect ends here
+    const active = () => B.running && gen === B.gen;
+    if (!active()) return;   // a stale loop from before a disconnect/reconnect ends here
+    const retry = error => {
+      B.state = 'error'; B.error = error; draw();
+      B.backoff = Math.min(15000, (B.backoff || 1000) * 2);
+      setTimeout(() => poll(gen), B.backoff);
+    };
     const live = H.isEdit() && H.live(), url = bridgeBase() + '/poll?cid=' + B.cid + '&slug=' + encodeURIComponent(H.slug() || '') + '&mode=' + (live ? 'edit' : 'view') + '&v=' + encodeURIComponent(H.version || '') + '&wait=25';
     H.request({ method: 'GET', url, timeout: 35000 }, (err, res) => {
-      if (!B.running || gen !== B.gen) return;
+      if (!active()) return;
       if (err || !res || res.status !== 200) {
         if (res && res.status === 404 && !B.repaired) {   // the bridge restarted with a new token: fetch it again
-          B.repaired = true; return pairBridge(e2 => { if (!e2) { if (B.running && gen === B.gen) poll(gen); return; } B.state = 'error'; B.error = e2; draw(); });
+          B.repaired = true;
+          return pairBridge(e2 => {
+            if (!e2) return poll(gen);
+            B.repaired = false;
+            retry(e2);
+          }, active);
         }
-        B.state = 'error'; B.error = err ? 'Cannot reach the bridge. Is it running?' : (res.status === 404 ? 'The bridge rejected the URL or token.' : 'The bridge answered HTTP ' + res.status + '.'); draw();
-        B.backoff = Math.min(15000, (B.backoff || 1000) * 2); return void setTimeout(() => poll(gen), B.backoff);
+        return retry(err || !res ? 'Cannot reach the bridge. Is it running?' : (res.status === 404 ? 'The bridge rejected the URL or token.' : 'The bridge answered HTTP ' + res.status + '.'));
       }
       B.backoff = 0; B.repaired = false; if (B.state !== 'connected') { B.state = 'connected'; B.error = ''; draw(); }
       let cmds = []; try { cmds = JSON.parse(res.text).commands || []; } catch (e) {}
@@ -399,6 +419,7 @@
   }
   function reviewProposal(p) { S.view = { kind: 'proposal', id: p.id, title: (p.agent || 'agent') + ' proposes a change to the ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel of ' + p.slug + (p.note ? ': ' + p.note : ''), panes: [[p.pane === 'html' ? 'HTML panel' : 'Lists panel', p.before, p.after]] }; draw(); }
   function acceptProposal(p) {
+    if (!S.view || S.view.kind !== 'proposal' || S.view.id !== p.id || p.status !== 'pending') return;
     const live = H.isEdit() ? H.live() : null;
     if (!live || p.slug !== H.slug()) return notice('Open the editor of "' + p.slug + '" to accept this.');
     const cur = p.pane === 'html' ? live.html : live.dsl;
@@ -607,7 +628,14 @@
     card.appendChild(E('div', { class: 'wc-label', text: v.title }));
     v.panes.forEach(p => diffBlock(card, p[0], p[1], p[2]));
     const actions = [btn('\u2190 Back', () => { S.view = null; draw(); }, { mini: true })];
-    if (v.kind === 'proposal') { const p = S.proposals.find(x => x.id === v.id); if (p && p.status === 'pending') actions.push(btn('Apply to editor', () => acceptProposal(p), { accent: true }), btn('Reject', () => rejectProposal(p))); }
+    if (v.kind === 'proposal') {
+      const p = S.proposals.find(x => x.id === v.id);
+      if (p && p.status === 'pending') {
+        const live = H.isEdit() && H.slug() === p.slug && H.live();
+        const current = live ? (p.pane === 'html' ? live.html : live.dsl) : null;
+        actions.push(btn('Apply to editor', () => acceptProposal(p), { accent: true, disabled: current == null || D.proposalState(p, current) === 'stale' }), btn('Reject', () => rejectProposal(p)));
+      }
+    }
     if (v.kind === 'folder') actions.push(btn('Apply folder copy to editor', applyFolder, { accent: true }), btn('Overwrite folder with editor', mirrorNow));
     row(card, actions); parent.appendChild(card); return true;
   }
@@ -651,7 +679,7 @@
       kids.push(btn('Download published copy', async () => { await seedFromPublished(slug); notice('Wrote the published copy of ' + slug + ' to the folder.'); await tick(true); }, { mini: true, title: 'Fetch the saved version from Perchance and write it to the folder.' }));
       row(parent, kids);
       row(parent, [btn('Download all files and assets (this generator)', () => downloadProject(true), { mini: true, disabled: !H.isEdit() || F.projectBusy })]);
-      note(parent, 'Saves this editor, its selected src files and readable cached assets/models to ' + slug + '/ in the master folder. Models are saved as complete files. Selecting it also enables automatic updates for this generator only.');
+      note(parent, 'Saves this editor, its selected src files and readable cached assets/models to a new snapshot under ' + slug + '/.weld-backup/snapshots/ in the master folder. Models are saved as complete files.');
       if (F.cfg.projectBackups[slug]) {
         row(parent, [btn('Pause project and asset updates (this generator)', pauseProject, { mini: true })]);
         note(parent, 'Project and asset updates are on for this generator. Checks run once a minute while its editor is visible and folder access is allowed.');
@@ -686,7 +714,7 @@
   }
   function proposalsSection(parent) {
     if (!S.proposals.length) return note(parent, 'Nothing yet. When an agent proposes a change it appears here with a diff.');
-    S.proposals.slice(0, 20).forEach(p => {
+    S.proposals.filter(p => p.status === 'pending').concat(S.proposals.filter(p => p.status !== 'pending')).slice(0, 20).forEach(p => {
       const live = H.isEdit() ? H.live() : null, cur = live && p.slug === H.slug() ? (p.pane === 'html' ? live.html : live.dsl) : null;
       const stale = p.status === 'pending' && cur != null && D.proposalState(p, cur) === 'stale';
       const d = H.diff(p.before, p.after);
@@ -694,7 +722,7 @@
         E('div', {}, [E('b', { text: p.agent }), E('span', { text: '  \u00b7  ' + p.slug + ' \u00b7 ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel \u00b7 +' + d.stats.add + ' \u2212' + d.stats.del + ' \u00b7 ' + ago(p.createdAt) }),
           E('span', { style: { marginLeft: '6px', color: p.status === 'applied' ? '#3fb950' : p.status === 'rejected' ? '#768390' : stale ? '#e5534b' : '#d29922' }, text: stale ? 'out of date' : p.status })]),
         p.note ? E('div', { style: { opacity: '0.8', fontSize: '12px' }, text: p.note }) : null,
-        p.status === 'pending' ? E('div', { class: 'wc-row', style: { gap: '6px', marginTop: '4px', flexWrap: 'wrap' } }, [btn('Review diff', () => reviewProposal(p), { mini: true, accent: !stale }), btn('Apply', () => acceptProposal(p), { mini: true, disabled: stale || !live, title: stale ? 'The editor changed since this was proposed.' : '' }), btn('Reject', () => rejectProposal(p), { mini: true })]) : null]));
+        p.status === 'pending' ? E('div', { class: 'wc-row', style: { gap: '6px', marginTop: '4px', flexWrap: 'wrap' } }, [btn('Review diff', () => reviewProposal(p), { mini: true, accent: !stale }), btn('Reject', () => rejectProposal(p), { mini: true })]) : null]));
     });
   }
   function agentsSection(parent) {

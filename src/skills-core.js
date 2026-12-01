@@ -505,12 +505,19 @@
   function group(matches) {
     return sections.map(c => Object.assign({}, c, { presets: matches.filter(p => p.category === c.id) })).filter(c => c.presets.length);
   }
+  const conciseReply = 'REPLY STYLE\nKeep explanations concise and lead with the result. Preserve complete code, exact names, error details, verification evidence and necessary caveats; brevity must never hide unfinished work.';
+  function findingsText(findings) {
+    if (!Array.isArray(findings)) return '';
+    const issues = findings.filter(f => f.severity === 'warn' || f.severity === 'error');
+    return 'WELD HEURISTIC FINDINGS (fresh live-editor analysis when this prompt was built; validate against current source)\n' +
+      (issues.length ? issues.map(f => '[' + f.severity + '] ' + f.pane + (f.line ? ' line ' + f.line : '') + ': ' + f.message + (f.hint ? '\n  Hint: ' + f.hint : '')).join('\n') : 'No warnings or errors found by Weld. This is not proof of correctness.');
+  }
   function buildPrompt(id, options) {
     const p = get(id);
     if (!p) throw new Error('Choose a valid skill first.');
     const o = options || {};
-    // Direct skills ship a complete prompt; send it whole (plus any extra instruction), no composition.
-    if (p.direct) { const extra = String(o.details || '').trim(); return p.prompt + (extra ? '\n\n' + extra : ''); }
+    // Direct skills keep the complete preset and append the options the user selected.
+    if (p.direct) return [p.prompt, String(o.details || '').trim(), o.concise ? conciseReply : '', findingsText(o.findings)].filter(Boolean).join('\n\n');
     const type = types.find(t => t.id === o.type);
     if (o.type && !type) throw new Error('Choose a known generator type.');
     if (type && p.types.length && !p.types.includes(type.id)) throw new Error('This skill does not match the selected generator type. Choose a matching skill or All generator & app types.');
@@ -524,7 +531,7 @@
       'CONSTRAINTS\nPreserve unrelated features, names, IDs, list references, working imports, saved data and formats. Perchance DSL is not plain JavaScript; distinguish templating from JavaScript inside scripts. Verify actual plugin APIs and current integration points rather than inventing them. Do not publish, replace providers, add paid services, expose secrets or migrate/delete user data without explicit approval. If a required detail is missing, ask a focused question before dependent work.'];
     if (p.category === 'dad') parts.splice(2, 0, 'PROJECT CONTEXT: DAD-CHAT\nThis generator should be a Dad Chat (dad-chat-v2) project. The STRUCTURE REFERENCE below is its documented file layout, chat-turn flow and Dad-native data format. Treat it as a map, not proof: confirm every file, function and window.* name in the real source before relying on it and report any difference. If the open generator is not a Dad-Chat project, say so before doing anything else. Dad-native is the master format; Tavern V2/V3 shapes are share-only exports. Where the task refers to USER DETAILS and none were given, ask one focused question instead of guessing.');
     if (type) parts.push('GENERATOR FOCUS\n' + type.title + '. This is the user-selected focus; verify the actual source supports it. Apply only relevant checks.');
-    if (o.concise) parts.push('REPLY STYLE\nKeep explanations concise and lead with the result. Preserve complete code, exact names, error details, verification evidence and necessary caveats; brevity must never hide unfinished work.');
+    if (o.concise) parts.push(conciseReply);
     if (p.refs.length) {
       const general = p.category === 'dad' ? '' : ' These summarize public conventions, not the behavior of any app version; the project own code and real sample files win, so tell the user where they differ.';
       parts.push('STRUCTURE REFERENCE\nLayout diagrams and file shapes for this task. Use them to find the right place and the right format, and confirm names against the real source.' + general + '\n\n' +
@@ -532,11 +539,8 @@
     }
     if (p.example) parts.push('WORKED EXAMPLE (shows the expected depth and format; adapt it to the real project and never copy its sample values)\n' + p.example.trim());
     if (String(o.details || '').trim()) parts.push('USER DETAILS\n' + String(o.details).trim());
-    if (Array.isArray(o.findings)) {
-      const issues = o.findings.filter(f => f.severity === 'warn' || f.severity === 'error');
-      parts.push('WELD HEURISTIC FINDINGS (fresh live-editor analysis when this prompt was built; validate against current source)\n' +
-        (issues.length ? issues.map(f => '[' + f.severity + '] ' + f.pane + (f.line ? ' line ' + f.line : '') + ': ' + f.message + (f.hint ? '\n  Hint: ' + f.hint : '')).join('\n') : 'No warnings or errors found by Weld. This is not proof of correctness.'));
-    }
+    const findings = findingsText(o.findings);
+    if (findings) parts.push(findings);
     parts.push('VERIFICATION & REPORT\nExercise the relevant preview workflows and inspect runtime/parser errors where available. Separate observed results from checks you could not run. ' +
       (p.mode === 'review' ? 'Report evidence, priority and suggested next steps.' : 'Explain what changed, why, what was actually verified and any remaining limitations. Do not claim success solely because code was written.'));
     return parts.join('\n\n');

@@ -97,6 +97,76 @@ mk.toasts = [];
   await sw.load(); sw.set('pending-key', 1); assert.equal(sw.pending(), 1);
   cur = { owner: 'o', repo: 'other', branch: 'main', token: 't' };
   assert.equal(sw.set('x', 1), false, 'not loaded for the new repo'); assert.equal(sw.pending(), 0); assert.equal(sw.get('pending-key', 'none'), 'none');
+  {
+    let repo = 'first', release, started;
+    const reading = new Promise(r => { started = r; });
+    const A = R.create({ config: () => ({ owner: 'o', repo, token: 'fixture' }), api: async (method, path) => {
+      if (/\/first$/.test(path)) { started(); await new Promise(r => { release = r; }); }
+      return path.includes('/contents/') ? { status: 404 } : { status: 200, json: { private: true } };
+    } });
+    const first = A.load(); await reading;
+    repo = 'second'; const second = A.load(); release();
+    assert.equal(await first, false); assert.equal(await second, true);
+    assert.match(A.status(), /o\/second/);
+  }
+  {
+    const saved = fakeGitHub(), A = mk(saved, 'queued'), B = mk(saved, 'remote');
+    await A.load(); A.set('note', { original: true }); await A.flush(); await B.load();
+    B.set('note', { original: true, remote: true }); await B.flush();
+    A.set('note', { original: true, local: true }); await A.load(); await A.flush();
+    assert.deepEqual(A.get('note'), { original: true, remote: true, local: true }, 'REST refresh retains the queued edit’s merge base');
+  }
+  {
+    const saved = fakeGitHub(); let failArchive = true;
+    const A = mk({ api: (method, path, body) => method === 'PUT' && path.includes('/conflicts/') && failArchive ? { status: 503 } : saved.api(method, path, body) }, 'local');
+    const B = mk(saved, 'remote'), path = '_weld-data/' + R.fileName('draft');
+    await A.load(); A.set('draft', { revision: 1 }); await A.flush(); await B.load();
+    B.set('draft', { revision: 2 }); await B.flush();
+    A.set('draft', { revision: 3 }); await A.load(); await A.flush();
+    assert.equal(JSON.parse(saved.files.get(path).text).value.revision, 2, 'a failed conflict archive leaves the remote copy intact');
+    assert.equal(A.pending(), 1);
+    failArchive = false; await A.flush();
+    assert.equal(JSON.parse(saved.files.get(path).text).value.revision, 3);
+    assert.ok([...saved.files].some(([name, record]) => name.includes('/conflicts/') && JSON.parse(record.text).value.revision === 2));
+  }
+  {
+    const saved = fakeGitHub(); let fail = false, release, started;
+    const writing = new Promise(r => { started = r; });
+    const A = mk({ api: async (method, path, body) => {
+      if (fail && method === 'PUT' && path.includes('/legacy/')) {
+        await saved.api(method, path, body);
+        return { status: 504 }; // the first archive lands but its response is lost
+      }
+      if (method === 'PUT' && path.includes(R.fileName('in-flight'))) { started(); await new Promise(r => { release = r; }); }
+      return saved.api(method, path, body);
+    } }, 'migration');
+    await A.load(); A.set('one', 'new'); A.set('two', 'new'); await A.flush();
+    fail = true;
+    const results = await A.importLegacyMany([['one', 'old'], ['two', 'old']], 'browser');
+    assert.deepEqual([...results.values()], [null, null], 'failed and unattempted archives both retain their originals');
+    fail = false; await A.flush();
+    assert.equal([...saved.files.keys()].filter(p => p.includes('/legacy/')).length, 2);
+    A.set('in-flight', true); const flushing = A.flush(); await writing;
+    assert.equal(A.pending(), 1, 'closing the tab while a write is in flight still warns');
+    release(); await flushing; assert.equal(A.pending(), 0);
+  }
+  {
+    const saved = fakeGitHub(); let pause = false, release, started;
+    const writing = new Promise(r => { started = r; });
+    const A = mk({ api: async (method, path, body) => {
+      if (pause && method === 'PUT' && path.includes(R.fileName('note'))) {
+        pause = false; started(); await new Promise(r => { release = r; });
+      }
+      return saved.api(method, path, body);
+    } }, 'local');
+    const B = mk(saved, 'remote');
+    await A.load(); A.set('note', { base: true }); await A.flush(); await B.load();
+    B.set('note', { base: true, remote: true }); await B.flush();
+    pause = true; A.set('note', { base: true, local: true }); const flush = A.flush(); await writing;
+    A.set('note', { base: true, local: true, later: true }); release(); await flush;
+    assert.deepEqual(A.get('note'), { base: true, remote: true, local: true, later: true });
+    await B.load(); assert.deepEqual(B.get('note'), A.get('note'), 'the second save retains the remote changes from the first merge');
+  }
   // A generator Push holds writes (each would be a commit moving the branch under the push); release sends them.
   {
     const g2 = fakeGitHub(), H2 = mk(g2, 'H'); await H2.load();
@@ -155,7 +225,7 @@ mk.toasts = [];
     await B.load(); assert.deepEqual(B.get('favorites'), [0]);
     // Both computers edit the scrapbook: merged in one commit, no REST, both entries kept.
     B.set('scrapbook', [{ id: 'b', t: 2 }, { id: 'a', t: 1 }]); await B.flush();
-    A.set('scrapbook', [{ id: 'a', t: 1 }, { id: 'c', t: 3 }]); A.set('favorites', [9]); await A.flush();
+    A.set('scrapbook', [{ id: 'a', t: 1 }, { id: 'c', t: 3 }]); A.set('favorites', [9]); await A.load(); await A.flush();
     assert.equal(g.stats.commits.length, 3);
     const sb = JSON.parse(g.files.get('_weld-data/' + R.fileName('scrapbook')).text).value.map(x => x.id).sort();
     assert.deepEqual(sb, ['a', 'b', 'c']); assert.ok(toasts.some(t => /merged/.test(t)));

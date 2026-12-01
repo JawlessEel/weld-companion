@@ -31,7 +31,7 @@
     if (!Number.isFinite(v)) return DEFAULT_ROUNDS;
     return Math.max(1, Math.min(MAX_ROUNDS_CAP, v));
   }
-  const slug = s => str(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'agent';
+  const slug = s => str(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-$/, '') || 'agent';
 
   // Built-in agent templates. Each is a role (system prompt) + a default goal + a tool subset.
   const DEFAULT_AGENTS = [

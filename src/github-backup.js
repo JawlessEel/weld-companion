@@ -30,6 +30,7 @@
     }
     if (op === 'inventory') {
       const entries = [], unavailable = [];
+      let unreadable = 0;
       if (typeof caches === 'undefined') unavailable.push('Cache Storage unavailable');
       else {
         for (const name of await caches.keys()) {
@@ -37,13 +38,16 @@
           for (const req of await cache.keys()) {
             if (!staticUrl(req.url) || req.method !== 'GET' || req.headers.has('authorization')) continue;
             const res = await cache.match(req);
-            if (!res || !res.ok || res.type === 'opaque') throw new Error('Cached asset unreadable');
-            const blob = await res.blob();
-            entries.push({ kind: 'cache', cache: name, url: req.url, size: blob.size,
-              version: res.headers.get('etag') || res.headers.get('last-modified') || '' });
+            if (!res || !res.ok || res.type === 'opaque') { unreadable++; continue; }
+            try {
+              const blob = await res.blob();
+              entries.push({ kind: 'cache', cache: name, url: req.url, size: blob.size,
+                version: res.headers.get('etag') || res.headers.get('last-modified') || '' });
+            } catch (e) { unreadable++; }
           }
         }
       }
+      if (unreadable) unavailable.push(unreadable + ' cached asset(s) unreadable');
       // Perchance's on-device GGUF runtime uses browser-model in origin-private storage.
       if (!navigator.storage || !navigator.storage.getDirectory) unavailable.push('OPFS unavailable');
       else {
