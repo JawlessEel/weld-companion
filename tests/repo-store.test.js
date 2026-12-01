@@ -110,6 +110,22 @@ mk.toasts = [];
     assert.match(A.status(), /o\/second/);
   }
   {
+    const saved = fakeGitHub(); let credential = 'previous', expired = false, release, started;
+    const writing = new Promise(r => { started = r; });
+    const A = R.create({ config: () => ({ owner: 'o', repo: 'r', token: credential }), delay: 0, api: async (method, path, body) => {
+      if (expired && method === 'PUT') { started(); await new Promise(r => { release = r; }); return { status: 401 }; }
+      return saved.api(method, path, body);
+    } });
+    await A.load(); expired = true; A.set('unsaved', { local: true }); const flushing = A.flush(); await writing;
+    credential = ''; assert.equal(A.ready(), false, 'clearing credentials pauses saves');
+    credential = 'replacement'; expired = false;
+    assert.equal(A.ready(), false, 'new credentials must recheck repository visibility');
+    const reloaded = A.load(); release(); await flushing; assert.equal(await reloaded, true);
+    assert.deepEqual(A.get('unsaved'), { local: true }, 'credential replacement preserves the interrupted save');
+    await A.flush();
+    assert.equal(JSON.parse(saved.files.get('_weld-data/' + R.fileName('unsaved')).text).value.local, true);
+  }
+  {
     const saved = fakeGitHub(), A = mk(saved, 'queued'), B = mk(saved, 'remote');
     await A.load(); A.set('note', { original: true }); await A.flush(); await B.load();
     B.set('note', { original: true, remote: true }); await B.flush();

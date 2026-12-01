@@ -69,14 +69,19 @@
     const changed = () => S.listeners.forEach(f => { try { f(); } catch (e) { } });
     const ident = x => x.owner + '/' + x.repo + '@' + String(x.branch || 'main');
     let target = null, loadingTarget = null;
-    // Writes need a repo that passed the private check. If the configured repo, branch or token changes, everything read
-    // from the old one is dropped (including queued edits) so it can never be written to the new one.
+    // Destination changes drop the old cache and queue. Replacing credentials for the same destination keeps unsaved
+    // edits and their merge base, but pauses writes until the repo passes the private check with the new credentials.
     function reset() { S.cache.clear(); S.base.clear(); S.sha.clear(); S.pending.clear(); S.names.clear(); S.extras = []; S.gql = true; S.loaded = false; S.verified = ''; S.truncated = false; if (S.timer) { clearTimeout(S.timer); S.timer = null; } }
     function c() {
-      const x = cfg(), next = x && x.token && x.owner && x.repo ? x : null;
-      if (target && next && ident(target) === ident(next) && target.token === next.token) return target;
+      const x = cfg(), next = x && x.owner && x.repo ? x : null;
+      if (target && next && ident(target) === ident(next)) {
+        if (target.token !== next.token) {
+          target = { ...next }; S.loaded = false; S.verified = ''; S.error = ''; S.gql = true;
+        }
+        return target.token ? target : null;
+      }
       if (target || next) { reset(); S.error = ''; target = next && { ...next }; }
-      return target;
+      return target && target.token ? target : null;
     }
     function checkTarget(x) { if (c() !== x) throw new Error('GitHub configuration changed'); }
     async function request(x, method, path, body) {
@@ -367,9 +372,11 @@
               held.length = 0; break;
             }
           } catch (e) {
-            if (c() !== x) break;
+            c(); const current = target;
+            if (!current || ident(current) !== ident(x)) break;
             batch.forEach(([k, v]) => { if (!S.pending.has(k)) S.pending.set(k, S.cache.has(k) ? S.cache.get(k) : v); });
             S.extras = extras.concat(S.extras);
+            if (current !== x) break;
             S.error = 'Could not save to GitHub: ' + ((e && e.message) || e) + '. Weld retries on the next save.'; try { toast(S.error, 9000); } catch (z) { }
             break;
           } finally { S.inFlight = 0; }
