@@ -130,11 +130,13 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
     assert.equal(res.toolCount, 22);
     const savedCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
     assert.match(savedCfg.token, /^[0-9a-f]{48}$/);
-    for (const fname of ['mcp-stdio.json', 'codex-config.toml', 'claude-code-command.txt', 'plugin-manifest.json', 'openapi-plugin.json', 'mac-launchd.plist']) {
+    for (const fname of ['mcp-stdio.json', 'codex-config.toml', 'claude-code-command.txt', 'plugin-manifest.json', 'openapi-plugin.json', 'mac-launchd.plist', 'windows-scheduled-task.ps1']) {
       const content = fs.readFileSync(path.join(outDir, fname), 'utf8');
       assert.ok(content.length > 20, fname + ' should be non-empty');
       assert.ok(!content.includes(savedCfg.token), fname + ' must never embed the secret bridge token');
     }
+    const winTask = fs.readFileSync(path.join(outDir, 'windows-scheduled-task.ps1'), 'utf8');
+    assert.ok(winTask.includes('conhost.exe') && winTask.includes('--headless'), 'windows-scheduled-task.ps1 must wrap node in conhost.exe --headless');
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(outDir, 'mcp-stdio.json'), 'utf8'));
     assert.ok(mcpCfg.mcpServers.weld.args[0].endsWith('weld-mcp-stdio.js'));
   } finally {

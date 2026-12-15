@@ -166,13 +166,28 @@ function buildGeneratedArtifacts({ rootDir, nodePath, port }) {
     ''
   ].join('\n');
 
+  const windowsScheduledTaskPs1 = [
+    "$ErrorActionPreference = 'Stop'",
+    "$taskName = 'WeldCompanionBridge'",
+    "$conhostExe = 'C:\\WINDOWS\\System32\\conhost.exe'",
+    "$nodeExe = '" + String(nodePath).replace(/'/g, "''") + "'",
+    "$scriptPath = '" + String(bridgeScript).replace(/'/g, "''") + "'",
+    "$action = New-ScheduledTaskAction -Execute $conhostExe -Argument ('--headless \"' + $nodeExe + '\" \"' + $scriptPath + '\"') -WorkingDirectory '" + String(rootDir).replace(/'/g, "''") + "'",
+    "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME",
+    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -Hidden",
+    "Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null",
+    "Start-ScheduledTask -TaskName $taskName",
+    ""
+  ].join('\r\n');
+
   return {
     'mcp-stdio.json': JSON.stringify(mcpStdio, null, 2) + '\n',
     'codex-config.toml': codexToml,
     'claude-code-command.txt': claudeCodeCmd,
     'plugin-manifest.json': JSON.stringify(pluginManifest, null, 2) + '\n',
     'openapi-plugin.json': JSON.stringify(openapiSpec, null, 2) + '\n',
-    'mac-launchd.plist': macLaunchdPlist
+    'mac-launchd.plist': macLaunchdPlist,
+    'windows-scheduled-task.ps1': windowsScheduledTaskPs1
   };
 }
 
