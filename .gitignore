@@ -12,5 +12,6 @@ Thumbs.db
 .env
 .env.*
 
-# Agent bridge secret (token + port)
+# Agent bridge secret (token + port) and generated local plugin configs
 bridge/.weld-bridge.json
+bridge/generated-configs/

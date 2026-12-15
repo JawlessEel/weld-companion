@@ -309,7 +309,7 @@
   }
 
   // ------------------------------------------------------------ agent bridge
-  function bridgeCfg() { B.cfg = Object.assign({ url: 'http://127.0.0.1:8765', token: '', auto: false, allowSample: false, allowPropose: true }, H.get(GM_KEYS.bridge, {}) || {}); return B.cfg; }
+  function bridgeCfg() { B.cfg = Object.assign({ url: 'http://127.0.0.1:8765', token: '', auto: false, allowSample: false, allowPropose: true, allowDirectEdit: false, allowPageControl: false }, H.get(GM_KEYS.bridge, {}) || {}); return B.cfg; }
   function saveBridgeCfg() { H.set(GM_KEYS.bridge, B.cfg); }
   function bridgeBase() { return B.cfg.url.replace(/\/+$/, '') + '/weld/' + B.cfg.token; }
   function loopbackUrl(u) { try { const x = new URL(u); return /^https?:$/.test(x.protocol) && /^(127\.0\.0\.1|localhost|\[::1\])$/.test(x.hostname === '::1' ? '[::1]' : x.hostname); } catch (e) { return false; } }
@@ -394,7 +394,68 @@
       return { id: p.id, status: p.status === 'pending' && cur != null && D.proposalState(p, cur) === 'stale' ? 'stale' : p.status };
     }
     if (cmd.tool === 'weld_sample') return sampleForAgent(args);
+    if (cmd.tool === 'weld_apply_edit') return applyDirectEdit(args);
+    if (cmd.tool === 'weld_save') return saveForAgent();
+    if (cmd.tool === 'weld_page_info') return pageApi('info', args);
+    if (cmd.tool === 'weld_dom_query') return pageApi('domQuery', args);
+    if (cmd.tool === 'weld_dom_action') return requirePageControl('domAction', args);
+    if (cmd.tool === 'weld_eval') return requirePageControl('evalCode', args);
+    if (cmd.tool === 'weld_navigate') return navigateForAgent(args);
+    if (cmd.tool === 'weld_storage') return requirePageControl('storage', args);
+    if (cmd.tool === 'weld_console') return pageApi('console', args);
+    if (cmd.tool === 'weld_reload_preview') return reloadPreviewForAgent(args);
     throw new Error('Not implemented: ' + cmd.tool);
+  }
+  function pageApi(method, args) {
+    if (!H.page || typeof H.page[method] !== 'function') throw new Error('Page control helper "' + method + '" is not available in this Weld build.');
+    return H.page[method](args);
+  }
+  function requirePageControl(method, args) {
+    bridgeCfg();
+    if (!B.cfg.allowPageControl) throw new Error('The user has not allowed agents to control the webpage. Enable "Let agents control the webpage" in Weld, Dev tab, Agent bridge.');
+    return pageApi(method, args);
+  }
+  async function applyDirectEdit(args) {
+    bridgeCfg();
+    if (!B.cfg.allowDirectEdit) throw new Error('The user has not allowed direct edits. Enable "Let agents edit & save directly" in Weld, Dev tab, Agent bridge, or use weld_propose_edit.');
+    const live = H.isEdit() ? H.live() : null;
+    if (!live || live.dsl == null) throw new Error('The generator\u2019s editor is not open in Weld. Open the generator with #edit first.');
+    const pane = args.pane === 'html' ? 'html' : 'dsl', current = pane === 'html' ? live.html : live.dsl;
+    if (current == null) throw new Error('The HTML editor pane is not available.');
+    let next;
+    if (typeof args.new_text === 'string') next = args.new_text;
+    else if (Array.isArray(args.edits) && args.edits.length) next = D.applyLineEdits(current, args.edits);
+    else throw new Error('Provide either new_text or a non-empty edits array.');
+    if (!H.applyPane(pane, next)) throw new Error('Could not write to the ' + (pane === 'html' ? 'HTML' : 'lists') + ' editor pane.');
+    const agent = String(args._agent || 'An agent');
+    let saved = false;
+    if (args.save) {
+      const saveRes = await saveForAgent();
+      saved = !!(saveRes && saveRes.ok);
+    }
+    H.toast(agent + ' edited the ' + (pane === 'html' ? 'HTML' : 'lists') + ' panel' + (args.note ? ': ' + String(args.note).slice(0, 80) : '') + (saved ? ' (Save triggered)' : ' (Ctrl+Z undoes)'), 5000);
+    return { ok: true, pane, applied: true, saved, lines: next.split('\n').length };
+  }
+  async function saveForAgent() {
+    bridgeCfg();
+    if (!B.cfg.allowDirectEdit) throw new Error('The user has not allowed direct edits/saves. Enable "Let agents edit & save directly" in Weld, Dev tab, Agent bridge.');
+    if (!H.isEdit()) throw new Error('The generator\u2019s editor is not open in Weld.');
+    return pageApi('save', {});
+  }
+  async function navigateForAgent(args) {
+    bridgeCfg();
+    if (!B.cfg.allowPageControl) throw new Error('The user has not allowed agents to control the webpage. Enable "Let agents control the webpage" in Weld, Dev tab, Agent bridge.');
+    if (args.slug != null && args.slug !== '') {
+      const slug = D.safeSlug(args.slug);
+      if (!slug) throw new Error('Invalid Perchance generator slug.');
+      args = Object.assign({}, args, { slug });
+    }
+    return pageApi('navigate', args);
+  }
+  async function reloadPreviewForAgent(args) {
+    bridgeCfg();
+    if (!B.cfg.allowPageControl && !B.cfg.allowSample) throw new Error('Enable "Let agents control the webpage" or "Let agents run samples" in Weld, Dev tab, Agent bridge.');
+    return pageApi('reloadPreview', args);
   }
   async function sampleForAgent(args) {
     bridgeCfg();
@@ -710,7 +771,9 @@
       check('Reconnect automatically when I open Perchance', B.cfg.auto, v => { B.cfg.auto = v; saveBridgeCfg(); })]);
     row(parent, [check('Let agents propose edits (they still need your approval)', B.cfg.allowPropose, v => { B.cfg.allowPropose = v; saveBridgeCfg(); }),
       check('Let agents run samples (re-rolls the generator)', B.cfg.allowSample, v => { B.cfg.allowSample = v; saveBridgeCfg(); }, 'Off by default: update() can have side effects on some generators.')]);
-    note(parent, 'Press Connect: Weld fetches the token from the bridge by itself, so there is nothing to paste. A userscript cannot start programs, so the bridge has to be running: run bridge\\install-autostart.ps1 once and it starts hidden at every Windows login (see docs/DEV.md), or double-click start-bridge.cmd when you need it.');
+    row(parent, [check('Let agents edit & save directly (skips diff review; Ctrl+Z still undoes)', B.cfg.allowDirectEdit, v => { B.cfg.allowDirectEdit = v; saveBridgeCfg(); }, 'Allows weld_apply_edit and weld_save without manual diff confirmation.'),
+      check('Let agents control the webpage (DOM, clicks, inputs, eval, storage, navigation)', B.cfg.allowPageControl, v => { B.cfg.allowPageControl = v; saveBridgeCfg(); }, 'Allows full AI control inside the Perchance page and generator preview iframe.')]);
+    note(parent, 'Press Connect: Weld fetches the token from the bridge by itself, so there is nothing to paste. Run npm run plugin:setup to configure AI apps (MCP or REST/OpenAPI), or npm run bridge to start the bridge.');
   }
   function proposalsSection(parent) {
     if (!S.proposals.length) return note(parent, 'Nothing yet. When an agent proposes a change it appears here with a diff.');

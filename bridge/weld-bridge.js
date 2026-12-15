@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Dev = require('../src/dev-core.js');
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BODY = 6 * 1048576;
 const CLIENT_TTL = 120000;     // allow a background browser's minute-long timer throttling
@@ -86,7 +86,43 @@ function createBridge(options) {
       tabId: { type: 'string', description: 'Exact browser tab ID from weld_status. Use when multiple tabs share a generator.' }
     }) }) : t.inputSchema;
     return { name: t.name, description: t.description, inputSchema: schema,
-      annotations: { title: t.name.replace(/^weld_/, '').replace(/_/g, ' '), readOnlyHint: !!t.readOnly, destructiveHint: false, idempotentHint: !!t.readOnly, openWorldHint: false } };
+      annotations: { title: t.name.replace(/^weld_/, '').replace(/_/g, ' '), readOnlyHint: !!t.readOnly, destructiveHint: !!t.destructive, idempotentHint: !!t.readOnly, openWorldHint: false } };
+  }
+  function buildPluginManifest() {
+    const tools = Dev.BRIDGE_TOOLS.map(mcpTool);
+    return {
+      schema_version: '1.0',
+      name_for_human: 'Weld Companion AI Plugin',
+      name_for_model: 'weld_companion',
+      version: VERSION,
+      description_for_human: 'Connect any AI app to your live Perchance webpage and editor via Weld Companion.',
+      description_for_model: 'Read, analyze, edit, save, and control live Perchance webpages and generator preview iframes through Weld Companion. Call weld_status first to see connected tabs and weld_get_primer before writing Perchance code.',
+      protocols: ['mcp-streamable-http', 'mcp-stdio', 'rest-openapi'],
+      tool_count: tools.length,
+      tools
+    };
+  }
+  function buildOpenApiSpec(hostHeader) {
+    const baseUrl = 'http://' + (hostHeader || '127.0.0.1:8765');
+    const paths = {};
+    for (const t of Dev.BRIDGE_TOOLS.map(mcpTool)) {
+      paths['/plugin/{token}/call/' + t.name] = {
+        post: {
+          operationId: t.name,
+          summary: t.annotations.title,
+          description: t.description,
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: false, content: { 'application/json': { schema: t.inputSchema } } },
+          responses: { '200': { description: 'Tool execution result', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, tool: { type: 'string' }, result: {}, isError: { type: 'boolean' } } } } } } }
+        }
+      };
+    }
+    return {
+      openapi: '3.1.0',
+      info: { title: 'Weld Companion AI Plugin API', version: VERSION, description: 'Loopback AI plugin API for reading, editing, and controlling live Perchance webpages through Weld Companion.' },
+      servers: [{ url: baseUrl }],
+      paths
+    };
   }
   function textResult(value, isError) {
     let text = typeof value === 'string' ? value : JSON.stringify(value, null, 1);
@@ -115,7 +151,7 @@ function createBridge(options) {
       return textResult(reason + ' ' + JSON.stringify(status), true);
     }
     const send = Object.assign({}, args); delete send.tab; delete send.tabId; delete send._agent;   // the agent name comes from the MCP session, never from the caller
-    if (name === 'weld_propose_edit') send._agent = (session && session.clientInfo && String(session.clientInfo.name || '').slice(0, 60)) || 'agent';
+    if (name === 'weld_propose_edit' || name === 'weld_apply_edit') send._agent = (session && session.clientInfo && String(session.clientInfo.name || '').slice(0, 60)) || 'agent';
     const reply = await dispatch(client, name, send, toolMs[name] || toolMs.default);
     return reply.ok ? textResult(reply.result === undefined ? 'ok' : reply.result) : textResult(reply.error || 'Failed', true);
   }
@@ -176,11 +212,43 @@ function createBridge(options) {
       if (!isLoopbackHost(req.headers.host)) return send(res, 403, { error: 'Forbidden host' });
       const url = new URL(req.url, 'http://127.0.0.1');
       const parts = url.pathname.split('/').filter(Boolean);
+      // ---- health: unauthenticated loopback liveness check (no secrets)
+      if (parts[0] === 'health' && parts.length === 1) {
+        if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+        const live = liveClients();
+        return send(res, 200, { ok: true, bridge: VERSION, connected: live.length > 0, tabs: live.length, tools: Dev.BRIDGE_TOOLS.length });
+      }
       // ---- pairing: /pair hands the token to the userscript. It needs a custom header, which a web page
       // cannot send cross-origin (the preflight gets no CORS approval), and a loopback Host (checked above).
       if (parts[0] === 'pair' && parts.length === 1) {
         if (req.method !== 'GET' || req.headers['x-weld-pair'] !== '1' || req.headers.origin) return send(res, 404, { error: 'Not found' });
         return send(res, 200, { ok: true, bridge: VERSION, token });
+      }
+      // ---- REST / OpenAPI plugin endpoints: /plugin/<token>/{manifest.json,openapi.json,tools,call/<tool>}
+      if (parts[0] === 'plugin') {
+        if (!parts[1] || !tokenOk(parts[1])) return send(res, 404, { error: 'Not found' });
+        const origin = req.headers.origin;
+        if (origin && !isLoopbackOrigin(origin)) return send(res, 403, { error: 'Forbidden origin' });
+        const sub = parts[2];
+        if (sub === 'manifest.json' && parts.length === 3 && req.method === 'GET') return send(res, 200, buildPluginManifest());
+        if (sub === 'openapi.json' && parts.length === 3 && req.method === 'GET') return send(res, 200, buildOpenApiSpec(req.headers.host));
+        if (sub === 'tools' && parts.length === 3 && req.method === 'GET') return send(res, 200, { bridge: VERSION, tools: Dev.BRIDGE_TOOLS.map(mcpTool) });
+        if (sub === 'call' && parts.length === 4 && req.method === 'POST') {
+          const toolName = decodeURIComponent(parts[3]);
+          if (!toolByName.has(toolName)) return send(res, 404, { ok: false, error: 'Unknown tool: ' + toolName });
+          let body = {};
+          const rawBody = await readBody(req);
+          if (rawBody.trim()) {
+            try { body = JSON.parse(rawBody); } catch (e) { return send(res, 400, { ok: false, error: 'Invalid JSON body' }); }
+          }
+          const agentName = String(req.headers['x-weld-agent'] || 'rest-plugin').slice(0, 60);
+          const result = await callTool(toolName, body, { clientInfo: { name: agentName } });
+          const text = result.content && result.content[0] ? result.content[0].text : '';
+          let parsed = text;
+          try { parsed = JSON.parse(text); } catch (e) {}
+          return send(res, 200, { ok: !result.isError, tool: toolName, result: parsed, isError: !!result.isError });
+        }
+        return send(res, 404, { error: 'Not found' });
       }
       // ---- MCP endpoint: /mcp/<token>
       if (parts[0] === 'mcp') {

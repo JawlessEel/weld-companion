@@ -239,5 +239,5 @@ D.BRIDGE_TOOLS.forEach(t => {
   assert.match(t.name, /^weld_[a-z_]+$/); assert.ok(t.description.length > 20); assert.equal(t.inputSchema.type, 'object');
   if (t.run) assert.ok(box.names.includes(t.run), t.name + ' maps to a real toolbox tool');
 });
-assert.equal(D.BRIDGE_TOOLS.filter(t => !t.readOnly).map(t => t.name).join(), 'weld_propose_edit', 'the only write-capable tool only proposes');
+assert.equal(D.BRIDGE_TOOLS.filter(t => !t.readOnly).map(t => t.name).join(), 'weld_propose_edit,weld_apply_edit,weld_save,weld_dom_action,weld_eval,weld_navigate,weld_storage,weld_reload_preview', 'write-capable tools are explicitly enumerated and opt-in gated');
 console.log('Dev core: refactoring, proposals, folder sync, agent hand-off and tool table passed');

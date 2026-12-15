@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/JawlessEel/weld-companion/issues
 // @downloadURL  https://raw.githubusercontent.com/JawlessEel/weld-companion/main/weld-companion.user.js
 // @updateURL    https://raw.githubusercontent.com/JawlessEel/weld-companion/main/weld-companion.user.js
-// @version      1.98.1
+// @version      1.99.0
 // @description  Quality-of-life upgrades for Perchance: favorites & recently-used, theme/reading comfort, save/copy/pin results, result history (undo-reroll), resizable inputs, generator folder management & CRUD, and an AI Helper you can edit or point at your own GPT (OpenAI / Anthropic / Google). All local, account-free. Companion to the Weld plugin suite; plus a federated Data Manager, an AICC pack (Lore Library, character round-trip, repair & recovery with quarantine), a Tools tab (AI Helper, character files), an Agents tab (in-browser, read-only assistants that investigate your generator with your own model), and a Library tab for readers (Scrapbook, chat story export, backup guardian) with night light in Comfort.
 // @author       therealwestninja
 // @match        https://perchance.org/*
@@ -56,7 +56,7 @@
 (function () {
   "use strict";
 
-  var WC_VERSION = "1.98.1"; // keep equal to @version (self-test report, working-copy README)
+  var WC_VERSION = "1.99.0"; // keep equal to @version (self-test report, working-copy README)
 
   // Top-frame only. With @noframes removed (so the Data Manager agent can run inside
   // generator sandbox frames), every existing module below must stay in the top frame.
@@ -12124,6 +12124,322 @@
       fin(String((e && e.message) || e));
     }
   }
+  // ---- Full AI webpage control helpers (used by Dev Agent Bridge & in-iframe agent) ----
+  var WC_CONSOLE_BUF = [];
+  (function hookWcConsole() {
+    try {
+      var push = function (level, args) {
+        var text = Array.prototype.slice
+          .call(args)
+          .map(function (v) {
+            if (typeof v === "string") return v;
+            try { return JSON.stringify(v); } catch (e) { return String(v); }
+          })
+          .join(" ")
+          .slice(0, 1500);
+        WC_CONSOLE_BUF.push({ t: Date.now(), level: level, text: text });
+        if (WC_CONSOLE_BUF.length > 200) WC_CONSOLE_BUF.shift();
+      };
+      ["log", "warn", "error"].forEach(function (lvl) {
+        var orig = console[lvl];
+        if (typeof orig === "function" && !orig.__wcWrapped) {
+          var wrapped = function () {
+            try { push(lvl, arguments); } catch (e) {}
+            return orig.apply(console, arguments);
+          };
+          wrapped.__wcWrapped = true;
+          console[lvl] = wrapped;
+        }
+      });
+      window.addEventListener("error", function (ev) {
+        push("uncaught", [ev && ev.message ? ev.message : "Script error"]);
+      });
+      window.addEventListener("unhandledrejection", function (ev) {
+        var r = ev && ev.reason;
+        push("uncaught", [r && r.message ? r.message : String(r || "Unhandled rejection")]);
+      });
+    } catch (e) {}
+  })();
+
+  function wcSafeSerialize(val, depth) {
+    depth = depth || 0;
+    if (val === null || val === undefined) return val;
+    var t = typeof val;
+    if (t === "boolean" || t === "number") return Number.isFinite(val) || t === "boolean" ? val : String(val);
+    if (t === "string") return val.length > 50000 ? val.slice(0, 50000) + "\u2026 [truncated]" : val;
+    if (t === "function") return "[Function " + (val.name || "anonymous") + "]";
+    if (depth > 5) return "[MaxDepth]";
+    if (Array.isArray(val)) return val.slice(0, 200).map(function (x) { return wcSafeSerialize(x, depth + 1); });
+    if (typeof Element !== "undefined" && val instanceof Element) {
+      return {
+        __element: true,
+        tag: val.tagName.toLowerCase(),
+        id: val.id || "",
+        className: typeof val.className === "string" ? val.className : "",
+        text: (val.innerText || val.textContent || "").trim().slice(0, 500),
+      };
+    }
+    try {
+      var out = {}, keys = Object.keys(val).slice(0, 100);
+      for (var i = 0; i < keys.length; i++) out[keys[i]] = wcSafeSerialize(val[keys[i]], depth + 1);
+      return out;
+    } catch (e) {
+      return String(val);
+    }
+  }
+
+  function wcDomQueryLocal(doc, a) {
+    a = a || {};
+    var sel = String(a.selector || "").trim();
+    if (!sel) throw new Error("selector is required");
+    var limit = Math.max(1, Math.min(100, parseInt(a.limit, 10) || 25));
+    var nodes = doc.querySelectorAll(sel);
+    var items = [];
+    for (var i = 0; i < nodes.length && items.length < limit; i++) {
+      var el = nodes[i], r = null;
+      try {
+        var b = el.getBoundingClientRect();
+        r = { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) };
+      } catch (e) {}
+      var attrs = {};
+      if (el.attributes) {
+        for (var j = 0; j < el.attributes.length && j < 20; j++) {
+          attrs[el.attributes[j].name] = String(el.attributes[j].value || "").slice(0, 200);
+        }
+      }
+      var item = {
+        index: i,
+        tag: el.tagName ? el.tagName.toLowerCase() : "",
+        id: el.id || "",
+        classes: el.className && typeof el.className === "string" ? el.className.trim().split(/\s+/).filter(Boolean) : [],
+        text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 500),
+        value: "value" in el ? String(el.value == null ? "" : el.value).slice(0, 500) : undefined,
+        checked: "checked" in el ? !!el.checked : undefined,
+        disabled: "disabled" in el ? !!el.disabled : undefined,
+        rect: r,
+        attrs: attrs,
+      };
+      if (a.include_html) item.outerHTML = String(el.outerHTML || "").slice(0, 4000);
+      items.push(item);
+    }
+    return { selector: sel, total: nodes.length, returned: items.length, elements: items };
+  }
+
+  function wcDomActionLocal(doc, win, a) {
+    a = a || {};
+    var sel = String(a.selector || "").trim();
+    if (!sel) throw new Error("selector is required");
+    var nodes = doc.querySelectorAll(sel);
+    if (!nodes.length) throw new Error("No elements matched selector: " + sel);
+    var targets = a.all ? Array.prototype.slice.call(nodes, 0, 50) : [nodes[Math.max(0, parseInt(a.index, 10) || 0)]];
+    targets = targets.filter(Boolean);
+    if (!targets.length) throw new Error("No element at index " + a.index + " for selector: " + sel);
+    var act = String(a.action || "");
+    var val = a.value == null ? "" : String(a.value);
+    var attr = a.attr == null ? "" : String(a.attr);
+    targets.forEach(function (el) {
+      switch (act) {
+        case "click":
+          el.click();
+          break;
+        case "set_value": {
+          var proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? win.HTMLSelectElement && win.HTMLSelectElement.prototype : win.HTMLInputElement && win.HTMLInputElement.prototype;
+          var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+          if (desc && desc.set) desc.set.call(el, val);
+          else el.value = val;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          break;
+        }
+        case "set_text":
+          el.textContent = val;
+          break;
+        case "set_html":
+          el.innerHTML = val;
+          break;
+        case "set_attr":
+          if (!attr) throw new Error("attr is required for set_attr");
+          el.setAttribute(attr, val);
+          break;
+        case "remove_attr":
+          if (!attr) throw new Error("attr is required for remove_attr");
+          el.removeAttribute(attr);
+          break;
+        case "set_style":
+          if (!attr) throw new Error("attr (CSS property) is required for set_style");
+          el.style[attr] = val;
+          break;
+        case "add_class":
+          val.split(/\s+/).filter(Boolean).forEach(function (c) { el.classList.add(c); });
+          break;
+        case "remove_class":
+          val.split(/\s+/).filter(Boolean).forEach(function (c) { el.classList.remove(c); });
+          break;
+        case "remove":
+          if (el.parentNode) el.parentNode.removeChild(el);
+          break;
+        case "focus":
+          if (typeof el.focus === "function") el.focus();
+          break;
+        case "scroll":
+          if (typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "center" });
+          break;
+        case "dispatch_event":
+          el.dispatchEvent(new Event(val || "change", { bubbles: true, cancelable: true }));
+          break;
+        case "press_key": {
+          var key = val || "Enter";
+          el.dispatchEvent(new KeyboardEvent("keydown", { key: key, bubbles: true, cancelable: true }));
+          el.dispatchEvent(new KeyboardEvent("keyup", { key: key, bubbles: true, cancelable: true }));
+          break;
+        }
+        default:
+          throw new Error("Unsupported DOM action: " + act);
+      }
+    });
+    return { ok: true, action: act, selector: sel, affected: targets.length };
+  }
+
+  function wcEvalLocal(win, a) {
+    a = a || {};
+    var code = String(a.code || "");
+    if (!code.trim()) return Promise.reject(new Error("code is required"));
+    try {
+      var AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+      var fn;
+      try {
+        fn = new AsyncFn("args", "return (\n" + code + "\n);");
+      } catch (e) {
+        fn = new AsyncFn("args", code);
+      }
+      return Promise.resolve(fn.call(win, a.args)).then(function (res) {
+        return { ok: true, result: wcSafeSerialize(res, 0) };
+      });
+    } catch (e) {
+      return Promise.reject(new Error("Eval error: " + (e && e.message ? e.message : String(e))));
+    }
+  }
+
+  var WC_SECRET_STORAGE_RE = /token|secret|apikey|api_key|ghToken|bridge|password|credential/i;
+  function wcStorageLocal(win, a) {
+    a = a || {};
+    var area = a.area === "session" ? "session" : "local";
+    var store = area === "session" ? win.sessionStorage : win.localStorage;
+    if (!store) throw new Error(area + "Storage is unavailable");
+    var op = String(a.op || "list");
+    if (op === "list") {
+      var keys = [];
+      for (var i = 0; i < store.length && keys.length < 200; i++) {
+        var k = store.key(i);
+        if (k && !WC_SECRET_STORAGE_RE.test(k)) keys.push(k);
+      }
+      return { ok: true, area: area, count: keys.length, keys: keys };
+    }
+    var key = String(a.key || "");
+    if (!key) throw new Error("key is required");
+    if (WC_SECRET_STORAGE_RE.test(key)) throw new Error("Access to secret storage key is blocked: " + key);
+    if (op === "get") return { ok: true, area: area, key: key, value: store.getItem(key) };
+    if (op === "set") {
+      store.setItem(key, a.value == null ? "" : String(a.value));
+      return { ok: true, area: area, key: key, set: true };
+    }
+    if (op === "remove") {
+      store.removeItem(key);
+      return { ok: true, area: area, key: key, removed: true };
+    }
+    throw new Error("Unsupported storage op: " + op);
+  }
+
+  function wcAskPreview(op, args, timeoutMs) {
+    var dm = window.weldDataManager;
+    var f = document.querySelector("#outputIframeEl");
+    if (!dm || typeof dm.askWindow !== "function") return Promise.reject(new Error("The Data Manager frame bridge is not loaded."));
+    if (!f || !f.contentWindow) return Promise.reject(new Error("The generator preview iframe (#outputIframeEl) was not found on this page."));
+    return dm.askWindow(f.contentWindow, op, args || {}, timeoutMs || 15000);
+  }
+
+  function wcPageInfo(a) {
+    a = a || {};
+    var f = document.querySelector("#outputIframeEl");
+    var base = {
+      url: location.href,
+      title: document.title || "",
+      slug: currentSlug() || "",
+      editorOpen: isEditPage(),
+      hasPreviewFrame: !!(f && f.contentWindow),
+      weldVersion: WC_VERSION,
+    };
+    if (a.include_output === false) return Promise.resolve(base);
+    return getOutputResult().then(function (r) {
+      base.outputKind = r ? r.kind : "none";
+      base.outputText = r && r.text ? r.text.slice(0, 20000) : "";
+      return base;
+    });
+  }
+  function wcPageSave() {
+    doSave();
+    return Promise.resolve({ ok: true, message: "Triggered Perchance Save (Ctrl/Cmd+S). Watch Perchance's save indicator or Turnstile prompt." });
+  }
+  function wcPageDomQuery(a) {
+    a = a || {};
+    if (a.target === "top") return Promise.resolve(wcDomQueryLocal(document, a));
+    return wcAskPreview("domQuery", a, 12000);
+  }
+  function wcPageDomAction(a) {
+    a = a || {};
+    if (a.target === "top") return Promise.resolve(wcDomActionLocal(document, window, a));
+    return wcAskPreview("domAction", a, 12000);
+  }
+  function wcPageEval(a) {
+    a = a || {};
+    if (a.target === "top") return wcEvalLocal(editorPageWindow(), a);
+    return wcAskPreview("evalCode", a, 20000);
+  }
+  function wcPageNavigate(a) {
+    a = a || {};
+    if (a.drawer_tab) {
+      openWindow(String(a.drawer_tab));
+      if (!a.slug && !a.mode) return Promise.resolve({ ok: true, drawer_tab: String(a.drawer_tab) });
+    }
+    var targetSlug = a.slug || currentSlug();
+    if (!targetSlug) return Promise.reject(new Error("No generator slug specified or active."));
+    var wantHash = a.mode === "edit" ? "#edit" : a.mode === "view" ? "" : location.hash;
+    var dest = "https://perchance.org/" + encodeURIComponent(targetSlug) + wantHash;
+    setTimeout(function () { location.href = dest; }, 80);
+    return Promise.resolve({ ok: true, navigatingTo: dest });
+  }
+  function wcPageStorage(a) {
+    a = a || {};
+    if (a.target === "top") return Promise.resolve(wcStorageLocal(window, a));
+    return wcAskPreview("frameStorage", a, 12000);
+  }
+  function wcPageConsole(a) {
+    a = a || {};
+    var target = a.target || "both";
+    var limit = Math.max(1, Math.min(200, parseInt(a.limit, 10) || 50));
+    var topEntries = WC_CONSOLE_BUF.slice(-limit);
+    if (a.clear && (target === "top" || target === "both")) WC_CONSOLE_BUF.length = 0;
+    if (target === "top") return Promise.resolve({ top: topEntries });
+    return wcAskPreview("frameConsole", { limit: limit, clear: !!a.clear }, 8000).then(
+      function (res) {
+        return target === "preview" ? { preview: res.entries || [] } : { top: topEntries, preview: res.entries || [] };
+      },
+      function (err) {
+        return target === "preview" ? { preview: [], error: err && err.message } : { top: topEntries, preview: [], previewError: err && err.message };
+      }
+    );
+  }
+  function wcPageReloadPreview(a) {
+    a = a || {};
+    if (a.hard) {
+      var f = document.querySelector("#outputIframeEl");
+      if (!f) return Promise.reject(new Error("The generator preview iframe (#outputIframeEl) was not found."));
+      f.src = f.src;
+      return Promise.resolve({ ok: true, reloaded: "iframe" });
+    }
+    return wcAskPreview("reloadPreview", {}, 12000);
+  }
+
   window.weldProjectHost = {
     get: gget,
     set: gset,
@@ -12505,6 +12821,17 @@
           throw e;
         },
       );
+    },
+    page: {
+      info: wcPageInfo,
+      save: wcPageSave,
+      domQuery: wcPageDomQuery,
+      domAction: wcPageDomAction,
+      evalCode: wcPageEval,
+      navigate: wcPageNavigate,
+      storage: wcPageStorage,
+      console: wcPageConsole,
+      reloadPreview: wcPageReloadPreview,
     },
   };
 
@@ -13477,6 +13804,174 @@
       );
     }
 
+    // Self-contained iframe page-control helpers (top-frame IIFE returns early in subframes)
+    var FRAME_CONSOLE_BUF = [];
+    (function hookFrameConsole() {
+      try {
+        var push = function (level, args) {
+          var text = Array.prototype.slice
+            .call(args)
+            .map(function (v) {
+              if (typeof v === "string") return v;
+              try { return JSON.stringify(v); } catch (e) { return String(v); }
+            })
+            .join(" ")
+            .slice(0, 1500);
+          FRAME_CONSOLE_BUF.push({ t: Date.now(), level: level, text: text });
+          if (FRAME_CONSOLE_BUF.length > 200) FRAME_CONSOLE_BUF.shift();
+        };
+        ["log", "warn", "error"].forEach(function (lvl) {
+          var orig = console[lvl];
+          if (typeof orig === "function" && !orig.__wcFrameWrapped) {
+            var wrapped = function () {
+              try { push(lvl, arguments); } catch (e) {}
+              return orig.apply(console, arguments);
+            };
+            wrapped.__wcFrameWrapped = true;
+            console[lvl] = wrapped;
+          }
+        });
+        window.addEventListener("error", function (ev) {
+          push("uncaught", [ev && ev.message ? ev.message : "Script error"]);
+        });
+        window.addEventListener("unhandledrejection", function (ev) {
+          var r = ev && ev.reason;
+          push("uncaught", [r && r.message ? r.message : String(r || "Unhandled rejection")]);
+        });
+      } catch (e) {}
+    })();
+
+    function frameSafeSerialize(val, depth) {
+      depth = depth || 0;
+      if (val === null || val === undefined) return val;
+      var t = typeof val;
+      if (t === "boolean" || t === "number") return Number.isFinite(val) || t === "boolean" ? val : String(val);
+      if (t === "string") return val.length > 50000 ? val.slice(0, 50000) + "\u2026 [truncated]" : val;
+      if (t === "function") return "[Function " + (val.name || "anonymous") + "]";
+      if (depth > 5) return "[MaxDepth]";
+      if (Array.isArray(val)) return val.slice(0, 200).map(function (x) { return frameSafeSerialize(x, depth + 1); });
+      if (typeof Element !== "undefined" && val instanceof Element) {
+        return { __element: true, tag: val.tagName.toLowerCase(), id: val.id || "", className: typeof val.className === "string" ? val.className : "", text: (val.innerText || val.textContent || "").trim().slice(0, 500) };
+      }
+      try {
+        var out = {}, keys = Object.keys(val).slice(0, 100);
+        for (var i = 0; i < keys.length; i++) out[keys[i]] = frameSafeSerialize(val[keys[i]], depth + 1);
+        return out;
+      } catch (e) { return String(val); }
+    }
+
+    function frameDomQuery(a) {
+      a = a || {};
+      var sel = String(a.selector || "").trim();
+      if (!sel) throw new Error("selector is required");
+      var limit = Math.max(1, Math.min(100, parseInt(a.limit, 10) || 25));
+      var nodes = document.querySelectorAll(sel);
+      var items = [];
+      for (var i = 0; i < nodes.length && items.length < limit; i++) {
+        var el = nodes[i], r = null;
+        try { var b = el.getBoundingClientRect(); r = { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) }; } catch (e) {}
+        var attrs = {};
+        if (el.attributes) { for (var j = 0; j < el.attributes.length && j < 20; j++) attrs[el.attributes[j].name] = String(el.attributes[j].value || "").slice(0, 200); }
+        var item = {
+          index: i, tag: el.tagName ? el.tagName.toLowerCase() : "", id: el.id || "",
+          classes: el.className && typeof el.className === "string" ? el.className.trim().split(/\s+/).filter(Boolean) : [],
+          text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 500),
+          value: "value" in el ? String(el.value == null ? "" : el.value).slice(0, 500) : undefined,
+          checked: "checked" in el ? !!el.checked : undefined,
+          disabled: "disabled" in el ? !!el.disabled : undefined,
+          rect: r, attrs: attrs,
+        };
+        if (a.include_html) item.outerHTML = String(el.outerHTML || "").slice(0, 4000);
+        items.push(item);
+      }
+      return { selector: sel, total: nodes.length, returned: items.length, elements: items };
+    }
+
+    function frameDomAction(a) {
+      a = a || {};
+      var sel = String(a.selector || "").trim();
+      if (!sel) throw new Error("selector is required");
+      var nodes = document.querySelectorAll(sel);
+      if (!nodes.length) throw new Error("No elements matched selector: " + sel);
+      var targets = a.all ? Array.prototype.slice.call(nodes, 0, 50) : [nodes[Math.max(0, parseInt(a.index, 10) || 0)]];
+      targets = targets.filter(Boolean);
+      if (!targets.length) throw new Error("No element at index " + a.index + " for selector: " + sel);
+      var act = String(a.action || ""), val = a.value == null ? "" : String(a.value), attr = a.attr == null ? "" : String(a.attr);
+      targets.forEach(function (el) {
+        switch (act) {
+          case "click": el.click(); break;
+          case "set_value": {
+            var proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype : el.tagName === "SELECT" ? window.HTMLSelectElement && window.HTMLSelectElement.prototype : window.HTMLInputElement && window.HTMLInputElement.prototype;
+            var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+            if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+            break;
+          }
+          case "set_text": el.textContent = val; break;
+          case "set_html": el.innerHTML = val; break;
+          case "set_attr": if (!attr) throw new Error("attr is required for set_attr"); el.setAttribute(attr, val); break;
+          case "remove_attr": if (!attr) throw new Error("attr is required for remove_attr"); el.removeAttribute(attr); break;
+          case "set_style": if (!attr) throw new Error("attr (CSS property) is required for set_style"); el.style[attr] = val; break;
+          case "add_class": val.split(/\s+/).filter(Boolean).forEach(function (c) { el.classList.add(c); }); break;
+          case "remove_class": val.split(/\s+/).filter(Boolean).forEach(function (c) { el.classList.remove(c); }); break;
+          case "remove": if (el.parentNode) el.parentNode.removeChild(el); break;
+          case "focus": if (typeof el.focus === "function") el.focus(); break;
+          case "scroll": if (typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "center" }); break;
+          case "dispatch_event": el.dispatchEvent(new Event(val || "change", { bubbles: true, cancelable: true })); break;
+          case "press_key": {
+            var key = val || "Enter";
+            el.dispatchEvent(new KeyboardEvent("keydown", { key: key, bubbles: true, cancelable: true }));
+            el.dispatchEvent(new KeyboardEvent("keyup", { key: key, bubbles: true, cancelable: true }));
+            break;
+          }
+          default: throw new Error("Unsupported DOM action: " + act);
+        }
+      });
+      return { ok: true, action: act, selector: sel, affected: targets.length };
+    }
+
+    function frameEvalCode(a) {
+      a = a || {};
+      var code = String(a.code || "");
+      if (!code.trim()) return Promise.reject(new Error("code is required"));
+      var w = (typeof unsafeWindow !== "undefined" && unsafeWindow) || window;
+      try {
+        var AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+        var fn;
+        try { fn = new AsyncFn("args", "return (\n" + code + "\n);"); } catch (e) { fn = new AsyncFn("args", code); }
+        return Promise.resolve(fn.call(w, a.args)).then(function (res) {
+          return { ok: true, result: frameSafeSerialize(res, 0) };
+        });
+      } catch (e) {
+        return Promise.reject(new Error("Eval error: " + (e && e.message ? e.message : String(e))));
+      }
+    }
+
+    var FRAME_SECRET_RE = /token|secret|apikey|api_key|ghToken|bridge|password|credential/i;
+    function frameStorageOp(a) {
+      a = a || {};
+      var area = a.area === "session" ? "session" : "local";
+      var store = area === "session" ? window.sessionStorage : window.localStorage;
+      if (!store) throw new Error(area + "Storage is unavailable");
+      var op = String(a.op || "list");
+      if (op === "list") {
+        var keys = [];
+        for (var i = 0; i < store.length && keys.length < 200; i++) {
+          var k = store.key(i);
+          if (k && !FRAME_SECRET_RE.test(k)) keys.push(k);
+        }
+        return { ok: true, area: area, count: keys.length, keys: keys };
+      }
+      var key = String(a.key || "");
+      if (!key) throw new Error("key is required");
+      if (FRAME_SECRET_RE.test(key)) throw new Error("Access to secret storage key is blocked: " + key);
+      if (op === "get") return { ok: true, area: area, key: key, value: store.getItem(key) };
+      if (op === "set") { store.setItem(key, a.value == null ? "" : String(a.value)); return { ok: true, area: area, key: key, set: true }; }
+      if (op === "remove") { store.removeItem(key); return { ok: true, area: area, key: key, removed: true }; }
+      throw new Error("Unsupported storage op: " + op);
+    }
+
     function runOp(eng, op, a) {
       a = a || {};
       switch (op) {
@@ -13693,6 +14188,37 @@
                 return { samples: out, ms: Date.now() - t0, requested: count };
               });
           })();
+        case "domQuery":
+          return Promise.resolve().then(function () {
+            return frameDomQuery(a);
+          });
+        case "domAction":
+          return Promise.resolve().then(function () {
+            return frameDomAction(a);
+          });
+        case "evalCode":
+          return frameEvalCode(a);
+        case "frameStorage":
+          return Promise.resolve().then(function () {
+            return frameStorageOp(a);
+          });
+        case "frameConsole":
+          return Promise.resolve().then(function () {
+            var lim = Math.max(1, Math.min(200, parseInt(a && a.limit, 10) || 50));
+            var out = FRAME_CONSOLE_BUF.slice(-lim);
+            if (a && a.clear) FRAME_CONSOLE_BUF.length = 0;
+            return { entries: out };
+          });
+        case "reloadPreview":
+          return Promise.resolve().then(function () {
+            var w = (typeof unsafeWindow !== "undefined" && unsafeWindow) || window;
+            if (typeof w.update === "function") {
+              w.update();
+              return { ok: true, reloaded: "update" };
+            }
+            location.reload();
+            return { ok: true, reloaded: "location" };
+          });
         case "estimate":
           return navigator.storage && navigator.storage.estimate
             ? navigator.storage.estimate().then(function (e) {
@@ -13785,7 +14311,9 @@
         // IndexedDB, so they must answer even when the engine can't be built
         // (some generators fail engine construction; the result reader still works).
         var ENGINE_FREE =
-          d.op === "pageText" || d.op === "ping" || d.op === "sample";
+          d.op === "pageText" || d.op === "ping" || d.op === "sample" ||
+          d.op === "domQuery" || d.op === "domAction" || d.op === "evalCode" ||
+          d.op === "frameStorage" || d.op === "frameConsole" || d.op === "reloadPreview";
         if (!eng && !ENGINE_FREE) {
           reply({
             ok: false,
@@ -28797,7 +29325,17 @@
     { name: 'weld_get_html_map', description: 'Structure of the HTML panel: element ids, functions, root.* use, storage, hosts. Useful when the panel is too big to read.', inputSchema: { type: 'object', properties: {} }, readOnly: true, run: 'get_html_map' },
     { name: 'weld_sample', description: 'Re-roll the generator through its own update() and return the results plus variety statistics. Only runs when the user has the generator open in Weld; may be refused for chat/AI generators.', inputSchema: { type: 'object', properties: { count: { type: 'integer', minimum: 5, maximum: 100 } } }, readOnly: true },
     { name: 'weld_propose_edit', description: 'Propose a change to one panel. NOTHING is applied: the user reviews a diff in Weld and accepts or rejects it. Send either new_text (the complete new panel) or edits (line ranges to replace; end_line = start_line-1 inserts). The editor must be open.', inputSchema: { type: 'object', properties: { pane: paneEnum, new_text: { type: 'string' }, edits: { type: 'array', items: { type: 'object', properties: { start_line: { type: 'integer' }, end_line: { type: 'integer' }, text: { type: 'string' } }, required: ['start_line', 'end_line', 'text'] } }, note: { type: 'string', description: 'Why, in one or two sentences, shown to the user.' } }, required: ['pane'] }, readOnly: false },
-    { name: 'weld_proposal_status', description: 'Check a proposal: pending, applied, rejected or stale.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, readOnly: true }
+    { name: 'weld_proposal_status', description: 'Check a proposal: pending, applied, rejected or stale.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, readOnly: true },
+    { name: 'weld_apply_edit', description: 'Directly apply an edit to the open generator\'s DSL or HTML panel via CodeMirror (Ctrl+Z still undoes). Optionally triggers Perchance Save. Requires "Let agents edit & save directly" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { pane: paneEnum, new_text: { type: 'string' }, edits: { type: 'array', items: { type: 'object', properties: { start_line: { type: 'integer' }, end_line: { type: 'integer' }, text: { type: 'string' } }, required: ['start_line', 'end_line', 'text'] } }, save: { type: 'boolean', description: 'Trigger Perchance Save (Ctrl/Cmd+S) after applying.' }, note: { type: 'string', description: 'Short summary shown in a toast.' } }, required: ['pane'] }, readOnly: false },
+    { name: 'weld_save', description: 'Trigger Perchance\'s built-in Save (Ctrl/Cmd+S) on the open generator editor. Requires "Let agents edit & save directly" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: {} }, readOnly: false },
+    { name: 'weld_page_info', description: 'Inspect the live Perchance webpage: URL, title, slug, editor mode, preview iframe status, and current rendered output text.', inputSchema: { type: 'object', properties: { include_output: { type: 'boolean', description: 'Include rendered preview output text (default true).' } } }, readOnly: true },
+    { name: 'weld_dom_query', description: 'Query DOM elements in the generator preview iframe or top Perchance page by CSS selector.', inputSchema: { type: 'object', properties: { selector: { type: 'string', description: 'CSS selector to query.' }, target: { type: 'string', enum: ['preview', 'top'], description: 'Where to query: preview (generator sandbox iframe, default) or top (Perchance host page).' }, limit: { type: 'integer', minimum: 1, maximum: 100 }, include_html: { type: 'boolean', description: 'Include truncated outerHTML for each match.' } }, required: ['selector'] }, readOnly: true },
+    { name: 'weld_dom_action', description: 'Interact with or mutate DOM elements in the generator preview iframe or top Perchance page (click, type/set_value, set_text, set_html, set_attr, remove_attr, set_style, add_class, remove_class, remove, focus, scroll, dispatch_event, press_key). Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['preview', 'top'] }, selector: { type: 'string', description: 'CSS selector for the element(s).' }, index: { type: 'integer', minimum: 0, description: '0-based match index (default 0).' }, all: { type: 'boolean', description: 'Apply action to all matching elements (up to 50).' }, action: { type: 'string', enum: ['click', 'set_value', 'set_text', 'set_html', 'set_attr', 'remove_attr', 'set_style', 'add_class', 'remove_class', 'remove', 'focus', 'scroll', 'dispatch_event', 'press_key'] }, value: { type: 'string', description: 'Value/text/HTML/class/key/event name depending on action.' }, attr: { type: 'string', description: 'Attribute or CSS property name (for set_attr, remove_attr, set_style).' } }, required: ['selector', 'action'] }, readOnly: false, destructive: true },
+    { name: 'weld_eval', description: 'Execute JavaScript inside the generator preview iframe or top Perchance page and return the JSON-serializable result (awaits Promises). Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { code: { type: 'string', description: 'JavaScript body or expression to run. Receives `args` parameter.' }, target: { type: 'string', enum: ['preview', 'top'], description: 'Execution target: preview (default) or top.' }, args: { description: 'Optional JSON-serializable argument passed as `args`.' } }, required: ['code'] }, readOnly: false, destructive: true },
+    { name: 'weld_navigate', description: 'Navigate the Perchance tab to a generator slug, toggle #edit mode, or open a Weld drawer tab. Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { slug: { type: 'string', description: 'Perchance generator slug to open (letters, digits, hyphens, underscores).' }, mode: { type: 'string', enum: ['edit', 'view'], description: 'Open in #edit mode or view mode.' }, drawer_tab: { type: 'string', description: 'Open the Weld drawer to a specific tab (e.g. dev, project, skills, studio, tools, library, backups, github, generators).' } } }, readOnly: false },
+    { name: 'weld_storage', description: 'List, read, write, or remove localStorage or sessionStorage items in the preview iframe or top page (Weld secret keys are always blocked). Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'get', 'set', 'remove'] }, area: { type: 'string', enum: ['local', 'session'] }, target: { type: 'string', enum: ['preview', 'top'] }, key: { type: 'string' }, value: { type: 'string' } }, required: ['op'] }, readOnly: false },
+    { name: 'weld_console', description: 'Read captured console messages (log, warn, error, uncaught) from the generator preview iframe or top page for debugging.', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['preview', 'top', 'both'] }, limit: { type: 'integer', minimum: 1, maximum: 200 }, clear: { type: 'boolean' } } }, readOnly: true },
+    { name: 'weld_reload_preview', description: 'Reload or re-run the generator preview (calls update() inside the preview iframe or reloads the frame). Requires "Let agents control the webpage" or "Let agents run samples" enabled.', inputSchema: { type: 'object', properties: { hard: { type: 'boolean', description: 'Reload the iframe src instead of calling update().' } } }, readOnly: false }
   ];
 
   return {
@@ -29121,7 +29659,7 @@
   }
 
   // ------------------------------------------------------------ agent bridge
-  function bridgeCfg() { B.cfg = Object.assign({ url: 'http://127.0.0.1:8765', token: '', auto: false, allowSample: false, allowPropose: true }, H.get(GM_KEYS.bridge, {}) || {}); return B.cfg; }
+  function bridgeCfg() { B.cfg = Object.assign({ url: 'http://127.0.0.1:8765', token: '', auto: false, allowSample: false, allowPropose: true, allowDirectEdit: false, allowPageControl: false }, H.get(GM_KEYS.bridge, {}) || {}); return B.cfg; }
   function saveBridgeCfg() { H.set(GM_KEYS.bridge, B.cfg); }
   function bridgeBase() { return B.cfg.url.replace(/\/+$/, '') + '/weld/' + B.cfg.token; }
   function loopbackUrl(u) { try { const x = new URL(u); return /^https?:$/.test(x.protocol) && /^(127\.0\.0\.1|localhost|\[::1\])$/.test(x.hostname === '::1' ? '[::1]' : x.hostname); } catch (e) { return false; } }
@@ -29206,7 +29744,68 @@
       return { id: p.id, status: p.status === 'pending' && cur != null && D.proposalState(p, cur) === 'stale' ? 'stale' : p.status };
     }
     if (cmd.tool === 'weld_sample') return sampleForAgent(args);
+    if (cmd.tool === 'weld_apply_edit') return applyDirectEdit(args);
+    if (cmd.tool === 'weld_save') return saveForAgent();
+    if (cmd.tool === 'weld_page_info') return pageApi('info', args);
+    if (cmd.tool === 'weld_dom_query') return pageApi('domQuery', args);
+    if (cmd.tool === 'weld_dom_action') return requirePageControl('domAction', args);
+    if (cmd.tool === 'weld_eval') return requirePageControl('evalCode', args);
+    if (cmd.tool === 'weld_navigate') return navigateForAgent(args);
+    if (cmd.tool === 'weld_storage') return requirePageControl('storage', args);
+    if (cmd.tool === 'weld_console') return pageApi('console', args);
+    if (cmd.tool === 'weld_reload_preview') return reloadPreviewForAgent(args);
     throw new Error('Not implemented: ' + cmd.tool);
+  }
+  function pageApi(method, args) {
+    if (!H.page || typeof H.page[method] !== 'function') throw new Error('Page control helper "' + method + '" is not available in this Weld build.');
+    return H.page[method](args);
+  }
+  function requirePageControl(method, args) {
+    bridgeCfg();
+    if (!B.cfg.allowPageControl) throw new Error('The user has not allowed agents to control the webpage. Enable "Let agents control the webpage" in Weld, Dev tab, Agent bridge.');
+    return pageApi(method, args);
+  }
+  async function applyDirectEdit(args) {
+    bridgeCfg();
+    if (!B.cfg.allowDirectEdit) throw new Error('The user has not allowed direct edits. Enable "Let agents edit & save directly" in Weld, Dev tab, Agent bridge, or use weld_propose_edit.');
+    const live = H.isEdit() ? H.live() : null;
+    if (!live || live.dsl == null) throw new Error('The generator\u2019s editor is not open in Weld. Open the generator with #edit first.');
+    const pane = args.pane === 'html' ? 'html' : 'dsl', current = pane === 'html' ? live.html : live.dsl;
+    if (current == null) throw new Error('The HTML editor pane is not available.');
+    let next;
+    if (typeof args.new_text === 'string') next = args.new_text;
+    else if (Array.isArray(args.edits) && args.edits.length) next = D.applyLineEdits(current, args.edits);
+    else throw new Error('Provide either new_text or a non-empty edits array.');
+    if (!H.applyPane(pane, next)) throw new Error('Could not write to the ' + (pane === 'html' ? 'HTML' : 'lists') + ' editor pane.');
+    const agent = String(args._agent || 'An agent');
+    let saved = false;
+    if (args.save) {
+      const saveRes = await saveForAgent();
+      saved = !!(saveRes && saveRes.ok);
+    }
+    H.toast(agent + ' edited the ' + (pane === 'html' ? 'HTML' : 'lists') + ' panel' + (args.note ? ': ' + String(args.note).slice(0, 80) : '') + (saved ? ' (Save triggered)' : ' (Ctrl+Z undoes)'), 5000);
+    return { ok: true, pane, applied: true, saved, lines: next.split('\n').length };
+  }
+  async function saveForAgent() {
+    bridgeCfg();
+    if (!B.cfg.allowDirectEdit) throw new Error('The user has not allowed direct edits/saves. Enable "Let agents edit & save directly" in Weld, Dev tab, Agent bridge.');
+    if (!H.isEdit()) throw new Error('The generator\u2019s editor is not open in Weld.');
+    return pageApi('save', {});
+  }
+  async function navigateForAgent(args) {
+    bridgeCfg();
+    if (!B.cfg.allowPageControl) throw new Error('The user has not allowed agents to control the webpage. Enable "Let agents control the webpage" in Weld, Dev tab, Agent bridge.');
+    if (args.slug != null && args.slug !== '') {
+      const slug = D.safeSlug(args.slug);
+      if (!slug) throw new Error('Invalid Perchance generator slug.');
+      args = Object.assign({}, args, { slug });
+    }
+    return pageApi('navigate', args);
+  }
+  async function reloadPreviewForAgent(args) {
+    bridgeCfg();
+    if (!B.cfg.allowPageControl && !B.cfg.allowSample) throw new Error('Enable "Let agents control the webpage" or "Let agents run samples" in Weld, Dev tab, Agent bridge.');
+    return pageApi('reloadPreview', args);
   }
   async function sampleForAgent(args) {
     bridgeCfg();
@@ -29522,7 +30121,9 @@
       check('Reconnect automatically when I open Perchance', B.cfg.auto, v => { B.cfg.auto = v; saveBridgeCfg(); })]);
     row(parent, [check('Let agents propose edits (they still need your approval)', B.cfg.allowPropose, v => { B.cfg.allowPropose = v; saveBridgeCfg(); }),
       check('Let agents run samples (re-rolls the generator)', B.cfg.allowSample, v => { B.cfg.allowSample = v; saveBridgeCfg(); }, 'Off by default: update() can have side effects on some generators.')]);
-    note(parent, 'Press Connect: Weld fetches the token from the bridge by itself, so there is nothing to paste. A userscript cannot start programs, so the bridge has to be running: run bridge\\install-autostart.ps1 once and it starts hidden at every Windows login (see docs/DEV.md), or double-click start-bridge.cmd when you need it.');
+    row(parent, [check('Let agents edit & save directly (skips diff review; Ctrl+Z still undoes)', B.cfg.allowDirectEdit, v => { B.cfg.allowDirectEdit = v; saveBridgeCfg(); }, 'Allows weld_apply_edit and weld_save without manual diff confirmation.'),
+      check('Let agents control the webpage (DOM, clicks, inputs, eval, storage, navigation)', B.cfg.allowPageControl, v => { B.cfg.allowPageControl = v; saveBridgeCfg(); }, 'Allows full AI control inside the Perchance page and generator preview iframe.')]);
+    note(parent, 'Press Connect: Weld fetches the token from the bridge by itself, so there is nothing to paste. Run npm run plugin:setup to configure AI apps (MCP or REST/OpenAPI), or npm run bridge to start the bridge.');
   }
   function proposalsSection(parent) {
     if (!S.proposals.length) return note(parent, 'Nothing yet. When an agent proposes a change it appears here with a diff.');
