@@ -10047,11 +10047,27 @@
     return gget("vaultChats", false) === true;
   }
 
+  function sbOriginMismatchesSource(source, target) {
+    if (target === "*") return false;
+    try {
+      // Cross-origin windows throw SecurityError when reading .location.origin;
+      // only same-origin windows (e.g. SB_WIN or a navigated frame) expose it.
+      var curOrigin = source && source.location && source.location.origin;
+      if (curOrigin && curOrigin !== "null" && curOrigin !== target) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function sbReply(source, origin, nonce, result) {
+    if (!source || typeof source.postMessage !== "function") return;
+    var target = origin && origin !== "null" ? origin : "*";
+    if (sbOriginMismatchesSource(source, target)) return;
     try {
       source.postMessage(
         { channel: SB, type: "reply", nonce: nonce, result: result },
-        origin && origin !== "null" ? origin : "*",
+        target,
       );
     } catch (e) {}
   }
@@ -10839,10 +10855,13 @@
     return sbBusBC;
   }
   function sbBusPush(source, origin, channel, message) {
+    if (!source || typeof source.postMessage !== "function") return false;
+    var target = origin && origin !== "null" ? origin : "*";
+    if (sbOriginMismatchesSource(source, target)) return false;
     try {
       source.postMessage(
         { channel: SB, type: "bus", busChannel: channel, message: message },
-        origin && origin !== "null" ? origin : "*",
+        target,
       );
       return true;
     } catch (e) {
@@ -11848,16 +11867,18 @@
       return;
     }
     if (!isSb) return;
-    var source = ev.source || SB_WIN;
+    var source = ev.source;
+    if (!source || typeof source.postMessage !== "function") return;
 
     if (d.type === "hello") {
-      sbRec("tx", "here", ev.origin, "reply to hello");
-      sbDebug("skybridge: hello from", ev.origin, "\u2192 replying here");
-      // negotiate: respond with our range + capabilities; the plugin picks the common max
-      source.postMessage(
-        sbHere(),
-        ev.origin && ev.origin !== "null" ? ev.origin : "*",
-      );
+      var target = ev.origin && ev.origin !== "null" ? ev.origin : "*";
+      if (sbOriginMismatchesSource(source, target)) return;
+      try {
+        sbRec("tx", "here", ev.origin, "reply to hello");
+        sbDebug("skybridge: hello from", ev.origin, "\u2192 replying here");
+        // negotiate: respond with our range + capabilities; the plugin picks the common max
+        source.postMessage(sbHere(), target);
+      } catch (e) {}
       return;
     }
 
