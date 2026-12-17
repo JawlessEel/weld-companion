@@ -486,7 +486,8 @@ console.log('skybridge and GitHub push contract tests passed');
 {
   const BC = require('../src/backup-core.js');
   const sent = [];
-  const code = between('var sbBusSubs = {};', '// ---- the outer Helper as a bus AGENT') + between('function sbServiceBus(', 'function sbHandleMessage(');
+  const code = between('function sbOriginMismatchesSource(', 'function sbReply(')
+    + between('var sbBusSubs = {};', '// ---- the outer Helper as a bus AGENT') + between('function sbServiceBus(', 'function sbHandleMessage(');
   const env = { window: { WeldBackupCore: BC }, SB: 'weld.skybridge', BroadcastChannel: undefined, Promise, Date, sbMaybeAgent() {} };
   const ctx = { console, ...env }; vm.createContext(ctx); vm.runInContext(code, ctx);
   const frame = { postMessage: (m) => sent.push(m) };
