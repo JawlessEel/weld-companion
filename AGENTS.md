@@ -5,20 +5,21 @@ Gemini, Grok, opencode, Copilot).
 
 ## Project
 
-Weld Companion: a browser userscript (Tampermonkey / Violentmonkey) that adds
-features to any perchance.org generator. It relies on undocumented Perchance
-internals, so every feature must be feature-detected and fail soft. Never break
-the host page.
+Weld Companion: a browser userscript (pre-bundled in **AetherMonkey**, and compatible
+with Tampermonkey / Violentmonkey) that adds features to any perchance.org generator.
+It relies on undocumented Perchance internals, so every feature must be feature-detected
+and fail soft. Never break the host page.
 
-- `weld-companion.user.js` is the installable script. Users auto-update from
-  the raw GitHub URL in `@updateURL`, so whatever lands on `main` ships.
+- `weld-companion.user.js` is the installable script (also synced into
+  `AetherMonkey/extension/bundled-scripts/weld-companion.user.js` when shipped there).
+  Users auto-update from the raw GitHub URL in `@updateURL`, so whatever lands on `main` ships.
 - `src/studio-*.js` (Studio), `src/project-*.js` (Project tab), `src/dev-*.js`
   (Dev tab) and `src/skills-*.js` (Skills tab) are copied into the userscript between
   `/* BEGIN GENERATED STUDIO */` ... `/* END GENERATED STUDIO */` and the matching
   `PROJECT`, `DEV` and `SKILLS` markers by
   `npm run build`. Edit `src/`, then build. Don't hand-edit the generated blocks.
-- `bridge/weld-bridge.js` is the local MCP bridge for AI agents (Node, no
-  dependencies; `npm run bridge`). It binds to 127.0.0.1 only and its token lives in
+- `bridge/weld-bridge.js` is the local 22-tool MCP bridge for AI agents (Node, no
+  dependencies; `npm run bridge`). It binds to `127.0.0.1:8766` only and its token lives in
   `bridge/.weld-bridge.json` (git-ignored). Never log the token, put it in a state
   export (`bridge` is in `STATE_SECRET_KEYS`), or let an agent edit the editor
   without a diff review: `weld_propose_edit` only queues a proposal.
@@ -63,5 +64,7 @@ Preserve unrelated uncommitted work, secrets, required checks/reviews and the
 upstream push block. Force-push, shared-history rewrites, destructive deletion,
 discarding other work and access/security changes still need separate approval.
 
-## Running the bridge on Aaron's hosts (2026-11-22)
-Deploying, autostarting or exposing the bridge (ASUS Startup `Weld bridge.vbs`, Mac `com.weld.bridge`, Weld Remote on Funnel :8443) is MCP server work: follow `D:\projects\MCP_server\MCP_SERVER_OPERATIONS.md` on the ASUS or `/Volumes/MacMoneyMakerSSD/Ai_apps/mcp-servers/active/Skill_Library/MCP_SERVER_OPERATIONS.md` on the Mac / skill `mcp-server-operations`, with Aaron's OK first. Never re-run `bridge\install-autostart.ps1` on the ASUS: it overwrites `Weld bridge.vbs` so it starts node directly and bypasses `D:\projects\MCP_server\scripts\run-weld-bridge.ps1` (logging + single instance). Keep the .vbs pointed at that wrapper.
+## Running the bridge on Aaron's hosts (updated 2026-12-17)
+Deploying, autostarting or changing the bridge is MCP server work: follow `D:\projects\MCP_server\MCP_SERVER_OPERATIONS.md` on the ASUS or `/Volumes/MacMoneyMakerSSD/Ai_apps/mcp-servers/active/Skill_Library/MCP_SERVER_OPERATIONS.md` on the Mac / skill `mcp-server-operations`, with Aaron's OK first.
+- **Active loopback topology (`weld.*` / `perchance.*` in Gemini Skills Hub):** Mac mini runs `com.weld.bridge` on `127.0.0.1:8766`, and Windows ASUS runs the headless Scheduled Task `WeldCompanionBridge` (`conhost.exe --headless`, `127.0.0.1:8766`), tunneled to Mac `127.0.0.1:8768` via `com.aw.weld-asus-tunnel` so **Gemini Skills Hub** fails over seamlessly across both machines without any separate public Funnel origin.
+- **Retired legacy launchers (do NOT revive):** ASUS Startup `Weld bridge.vbs` (`:8765`), `bridge\install-autostart.ps1`, and `Weld Remote` (`:3911` / Funnel `:8443`, `/weld/mcp`) were retired in Nov 2026 because separate OAuth origins broke Gemini connectors. Never run `bridge\install-autostart.ps1` or publish a separate Funnel port for Weld.
