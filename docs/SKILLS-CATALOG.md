@@ -1,6 +1,6 @@
 # Weld skills catalog
 
-Every skill preset in **Weld > Skills** (Weld Companion 1.100.0): **464 skills in 28 sections**. 198 of them are imported suites (image generation, website builder and extra skills; marked). Generated from `src/skills-*.js` by `npm run docs:skills`; if this file and the source disagree, the source wins.
+Every skill preset in **Weld > Skills** (Weld Companion 1.101.0): **464 skills in 28 sections**. 198 of them are imported suites (image generation, website builder and extra skills; marked). Generated from `src/skills-*.js` by `npm run docs:skills`; if this file and the source disagree, the source wins.
 
 Each entry shows the task text, the workflow and the acceptance check Weld puts in the prompt. How to run a skill: [SKILLS.md](SKILLS.md). Research sources: [SKILLS-SOURCES.md](SKILLS-SOURCES.md).
 
@@ -7052,7 +7052,7 @@ panel strings) is §4.3. Cheat sheet: §9.
 
 ## Load-bearing rules
 
-- **List & function syntax**: items indent under a `listName`; `{nestedList}` embeds, `{import:x}`
+- **List & function syntax**: items indent under a `listName`; `[nestedList]` selects an item, `{import:x}`
   imports. Functions: single-line `f(x) => expr` (no `return`, body on the same line) or multi-line
   `async f(o) =>` with an indented body and `return`. Names: letters/numbers/underscore only, can't
   start with a digit, can't be a JS reserved word.
@@ -10670,7 +10670,7 @@ panel strings) is §4.3. Cheat sheet: §9.
 
 ## Load-bearing rules
 
-- **List & function syntax**: items indent under a `listName`; `{nestedList}` embeds, `{import:x}`
+- **List & function syntax**: items indent under a `listName`; `[nestedList]` selects an item, `{import:x}`
   imports. Functions: single-line `f(x) => expr` (no `return`, body on the same line) or multi-line
   `async f(o) =>` with an indented body and `return`. Names: letters/numbers/underscore only, can't
   start with a digit, can't be a JS reserved word.
@@ -10751,7 +10751,7 @@ stop. The deep, measured reference lives in the plugin/generator sources linked 
 - **0.5 The HTML panel parser intercepts `{word}` and `[word]`** in string literals (incl. inside
   `<script>`), before JS runs — `['a [vibrant] flower']` breaks, `'\u{1F3B2}'` breaks. Fix: backslash-escape
   `\[ \] \{ \}`, use `String.fromCharCode`/`fromCodePoint`, or build markup via `innerHTML` at runtime.
-  You cannot put HTML inside a `[…]` square block — write `<` as `<`.
+  You cannot put HTML inside a `[…]` square block — write `<` as `\u003c`.
 - **0.6 A plugin's `$output` does NOT auto-run on import** — `{import:x}` defines it; nothing runs
   until something calls `root.x(...)`. Plugins that build their API as an `$output` side effect stay
   dark until called. Authors: make `$output` idempotent (cache on `window.__name`).
