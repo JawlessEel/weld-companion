@@ -106,5 +106,68 @@ assert.deepEqual(missing, [], 'host members used by src/ but missing: ' + missin
   assert.throws(() => C.zip([{ path: 'a', bytes: '' }, { path: 'a', bytes: '' }]), /duplicate/);
   assert.match(C.workingCopyName('dad-chat', new Date(2026, 9, 29, 8, 5, 3).getTime()), /^dad-chat-working-copy-20261029-080503$/);
   fs.rmSync(tmp, { recursive: true, force: true });
-  console.log('Host contract (no duplicate keys, every used member present, gh promise + callback api) and working-copy zip tests passed');
+
+  // Strict outer-IIFE scope check for wcPageInfo / wcPageNavigate (no Proxy fallback: out-of-scope names throw ReferenceError).
+  const pageFrom = src.indexOf('  function wcAskPreview(');
+  assert.ok(pageFrom > 0 && pageFrom < from, 'wcAskPreview..wcPageReloadPreview block not found');
+  const pageBlock = src.slice(pageFrom, from);
+  let reloadedCount = 0;
+  const navTimers = [];
+  const fakeLocation = {
+    href: 'https://perchance.org/utterly-hades',
+    pathname: '/utterly-hades',
+    search: '',
+    hash: '',
+    reload: () => { reloadedCount++; }
+  };
+  let editOpen = false;
+  const strictPageCtx = vm.createContext({
+    Promise, Object, Array, String, Number, Boolean, Error, Math, parseInt, encodeURIComponent,
+    WC_VERSION: '1.102.1',
+    WC_CONSOLE_BUF: [],
+    location: fakeLocation,
+    document: {
+      title: 'Gates of Hades',
+      querySelector: sel => (sel === '#outputIframeEl' ? { contentWindow: {} } : null)
+    },
+    window: {
+      weldDataManager: {
+        askWindow: (_win, op) => (op === 'pageText' ? Promise.resolve({ text: 'Infernal roll', kind: 'output' }) : Promise.resolve({ ok: true }))
+      },
+      weldHooks: { outputText: () => 'Fallback roll' }
+    },
+    genName: () => 'utterly-hades',
+    isEditMode: () => editOpen,
+    doSave: () => {},
+    openWindow: tab => calls.push(['drawer', tab]),
+    editorPageWindow: () => ({}),
+    wcDomQueryLocal: () => ({}),
+    wcDomActionLocal: () => ({}),
+    wcEvalLocal: () => Promise.resolve({ ok: true }),
+    wcStorageLocal: () => ({}),
+    wcEmitEvent: () => {},
+    setTimeout: fn => { navTimers.push(fn); return 1; }
+  });
+  vm.runInContext(pageBlock, strictPageCtx);
+
+  const infoRes = await strictPageCtx.wcPageInfo({});
+  assert.equal(infoRes.slug, 'utterly-hades');
+  assert.equal(infoRes.editorOpen, false);
+  assert.equal(infoRes.outputText, 'Infernal roll');
+  assert.equal(infoRes.weldVersion, '1.102.1');
+
+  const navEdit = await strictPageCtx.wcPageNavigate({ mode: 'edit' });
+  assert.equal(navEdit.ok, true);
+  assert.equal(navEdit.navigatingTo, 'https://perchance.org/utterly-hades#edit');
+  assert.equal(navEdit.reloadingForEdit, true, 'same-slug view->edit transition reloads to mount CodeMirror');
+  navTimers.splice(0).forEach(fn => fn());
+  assert.equal(fakeLocation.href, 'https://perchance.org/utterly-hades#edit');
+  assert.equal(reloadedCount, 1);
+
+  editOpen = true;
+  const navView = await strictPageCtx.wcPageNavigate({ mode: 'view' });
+  assert.equal(navView.navigatingTo, 'https://perchance.org/utterly-hades');
+  assert.equal(navView.reloadingForEdit, false);
+
+  console.log('Host contract (no duplicate keys, every used member present, gh promise + callback api, strict wcPageInfo/wcPageNavigate scope) and working-copy zip tests passed');
 })().catch(err => { console.error(err); process.exit(1); });

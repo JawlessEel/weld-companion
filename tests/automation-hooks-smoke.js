@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* End-to-end multi-hook smoke test across Weld Companion (v1.102.0)
+/* End-to-end multi-hook smoke test across Weld Companion (v1.102.1)
  * and AetherMonkey's Perchance connector (when checked out alongside weld-companion).
  *
  * Exercises all 4 hook families in a real two-frame VM browser + live loopback HTTP servers:
@@ -260,9 +260,9 @@ class FakeElement {
       current: () => ({ name: activeSlug, dsl: livePanels.dsl, html: livePanels.html, deps: null })
     };
     topWindow.docIdToView = { modelText: { state: { doc: livePanels.dsl } } };
-    topWindow.weldCompanion = { version: '1.102.0' };
+    topWindow.weldCompanion = { version: '1.102.1' };
     topWindow.weldProjectHost = {
-      version: '1.102.0',
+      version: '1.102.1',
       el: (tag, attrs, children) => new FakeElement(tag, attrs, children),
       get: topCtx.gget,
       set: topCtx.gset,

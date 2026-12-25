@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/JawlessEel/weld-companion/issues
 // @downloadURL  https://raw.githubusercontent.com/JawlessEel/weld-companion/main/weld-companion.user.js
 // @updateURL    https://raw.githubusercontent.com/JawlessEel/weld-companion/main/weld-companion.user.js
-// @version      1.102.0
+// @version      1.102.1
 // @description  Quality-of-life upgrades for Perchance: favorites & recently-used, theme/reading comfort, save/copy/pin results, result history (undo-reroll), resizable inputs, generator folder management & CRUD, and an AI Helper you can edit or point at your own GPT (OpenAI / Anthropic / Google). All local, account-free. Companion to the Weld plugin suite; plus a federated Data Manager, an AICC pack (Lore Library, character round-trip, repair & recovery with quarantine), a Tools tab (AI Helper, character files), an Agents tab (in-browser, read-only assistants that investigate your generator with your own model), and a Library tab for readers (Scrapbook, chat story export, backup guardian) with night light in Comfort.
 // @author       therealwestninja
 // @match        https://perchance.org/*
@@ -56,7 +56,7 @@
 (function () {
   "use strict";
 
-  var WC_VERSION = "1.102.0"; // keep equal to @version (self-test report, working-copy README)
+  var WC_VERSION = "1.102.1"; // keep equal to @version (self-test report, working-copy README)
 
   // Top-frame only. With @noframes removed (so the Data Manager agent can run inside
   // generator sandbox frames), every existing module below must stay in the top frame.
@@ -12633,17 +12633,23 @@
     var base = {
       url: location.href,
       title: document.title || "",
-      slug: currentSlug() || "",
-      editorOpen: isEditPage(),
+      slug: genName() || "",
+      editorOpen: isEditMode(),
       hasPreviewFrame: !!(f && f.contentWindow),
       weldVersion: WC_VERSION,
     };
     if (a.include_output === false) return Promise.resolve(base);
-    return getOutputResult().then(function (r) {
-      base.outputKind = r ? r.kind : "none";
-      base.outputText = r && r.text ? r.text.slice(0, 20000) : "";
-      return base;
-    });
+    return wcAskPreview("pageText", {}, 6000)
+      .catch(function () {
+        var h = window.weldHooks || {};
+        var t = typeof h.outputText === "function" ? h.outputText() : "";
+        return t ? { text: t, kind: "output" } : null;
+      })
+      .then(function (r) {
+        base.outputKind = r && r.kind ? r.kind : r && r.text ? "output" : "none";
+        base.outputText = r && r.text ? String(r.text).slice(0, 20000) : "";
+        return base;
+      });
   }
   function wcPageSave() {
     doSave();
@@ -12670,12 +12676,20 @@
       openWindow(String(a.drawer_tab));
       if (!a.slug && !a.mode) return Promise.resolve({ ok: true, drawer_tab: String(a.drawer_tab) });
     }
-    var targetSlug = a.slug || currentSlug();
+    var curSlug = genName();
+    var targetSlug = String(a.slug || curSlug || "").trim();
     if (!targetSlug) return Promise.reject(new Error("No generator slug specified or active."));
     var wantHash = a.mode === "edit" ? "#edit" : a.mode === "view" ? "" : location.hash;
     var dest = "https://perchance.org/" + encodeURIComponent(targetSlug) + wantHash;
-    setTimeout(function () { location.href = dest; }, 80);
-    return Promise.resolve({ ok: true, navigatingTo: dest });
+    var sameSlug = Boolean(curSlug && targetSlug.toLowerCase() === curSlug.toLowerCase());
+    var reloadForEdit = Boolean(sameSlug && a.mode === "edit" && !isEditMode());
+    setTimeout(function () {
+      location.href = dest;
+      if (reloadForEdit && typeof location.reload === "function") {
+        try { location.reload(); } catch (e) {}
+      }
+    }, 80);
+    return Promise.resolve({ ok: true, navigatingTo: dest, reloadingForEdit: reloadForEdit });
   }
   function wcPageStorage(a) {
     a = a || {};
