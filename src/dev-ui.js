@@ -395,6 +395,7 @@
     }
     if (cmd.tool === 'weld_sample') return sampleForAgent(args);
     if (cmd.tool === 'weld_apply_edit') return applyDirectEdit(args);
+    if (cmd.tool === 'weld_verify_state') return verifyStateForAgent(args);
     if (cmd.tool === 'weld_save') return saveForAgent();
     if (cmd.tool === 'weld_page_info') return pageApi('info', args);
     if (cmd.tool === 'weld_dom_query') return pageApi('domQuery', args);
@@ -415,6 +416,76 @@
     if (!B.cfg.allowPageControl) throw new Error('The user has not allowed agents to control the webpage. Enable "Let agents control the webpage" in Weld, Dev tab, Agent bridge.');
     return pageApi(method, args);
   }
+  const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function currentVerifySource() {
+    const live = H.isEdit() ? H.live() : null;
+    if (live && live.dsl != null) return { name: H.slug() || '', dsl: live.dsl, html: live.html, deps: (source() && source().deps) || null };
+    const s = source();
+    if (s && s.dsl != null) return { name: s.name || H.slug() || '', dsl: s.dsl, html: s.html, deps: s.deps || null };
+    throw new Error('No generator is loaded.');
+  }
+  async function readConsoleFailSoft() {
+    if (!H.page || typeof H.page.console !== 'function') return { available: false, top: [], preview: [] };
+    try {
+      const res = await H.page.console({ target: 'both', limit: 120, clear: false });
+      return {
+        available: true,
+        top: (res && Array.isArray(res.top)) ? res.top : [],
+        preview: (res && Array.isArray(res.preview)) ? res.preview : [],
+        previewError: (res && (res.previewError || res.error)) || ''
+      };
+    } catch (e) {
+      return { available: false, top: [], preview: [], previewError: (e && e.message) || String(e) };
+    }
+  }
+  async function verifyStateForAgent(args, internalOpts) {
+    args = args || {};
+    internalOpts = internalOpts || {};
+    bridgeCfg();
+    const wantReload = !!(args.reload_preview || args.reloadPreview);
+    const settleMs = Math.max(0, Math.min(2000, Number.isFinite(Number(args.settle_ms != null ? args.settle_ms : args.settleMs)) ? Math.floor(Number(args.settle_ms != null ? args.settle_ms : args.settleMs)) : (internalOpts.defaultSettleMs || 150)));
+    let sinceMs = Number(args.console_since_ms != null ? args.console_since_ms : (args.consoleSinceMs != null ? args.consoleSinceMs : internalOpts.sinceMs)) || 0;
+    let previewReloaded = false;
+    let previewReloadNote = '';
+
+    if (wantReload) {
+      const canReload = !!(B.cfg.allowPageControl || B.cfg.allowSample);
+      if (!canReload) {
+        if (!internalOpts.softReloadPermission) {
+          throw new Error('Enable "Let agents control the webpage" or "Let agents run samples" in Weld, Dev tab, Agent bridge.');
+        }
+        previewReloadNote = 'Skipped preview reload (enable webpage control or sampling in Weld Dev -> Agent bridge).';
+      } else if (!H.page || typeof H.page.reloadPreview !== 'function') {
+        previewReloadNote = 'Preview reload helper unavailable on this page.';
+      } else {
+        if (!sinceMs) sinceMs = Date.now();
+        try {
+          await H.page.reloadPreview({ hard: false });
+          previewReloaded = true;
+          if (settleMs > 0) await waitMs(settleMs);
+        } catch (e) {
+          previewReloadNote = (e && e.message) || String(e);
+        }
+      }
+    }
+
+    const cur = internalOpts.overrideSource || currentVerifySource();
+    const includeConsole = args.include_console !== false && args.includeConsole !== false;
+    const consoleSnap = includeConsole ? await readConsoleFailSoft() : { available: false, top: [], preview: [] };
+    const report = D.verifyGeneratorState(cur, {
+      beforeSource: internalOpts.beforeSource || null,
+      min_severity: args.min_severity || args.minSeverity || 'warn',
+      consoleAvailable: includeConsole ? consoleSnap.available : false,
+      topConsole: consoleSnap.top,
+      previewConsole: consoleSnap.preview,
+      previewConsoleError: consoleSnap.previewError,
+      consoleSinceMs: sinceMs,
+      includeConsoleWarn: !!(args.include_console_warn || args.includeConsoleWarn)
+    });
+    report.previewReloaded = previewReloaded;
+    if (previewReloadNote) report.previewReloadNote = previewReloadNote;
+    return report;
+  }
   async function applyDirectEdit(args) {
     bridgeCfg();
     if (!B.cfg.allowDirectEdit) throw new Error('The user has not allowed direct edits. Enable "Let agents edit & save directly" in Weld, Dev tab, Agent bridge, or use weld_propose_edit.');
@@ -426,15 +497,47 @@
     if (typeof args.new_text === 'string') next = args.new_text;
     else if (Array.isArray(args.edits) && args.edits.length) next = D.applyLineEdits(current, args.edits);
     else throw new Error('Provide either new_text or a non-empty edits array.');
+    const beforeSource = { name: H.slug() || '', dsl: live.dsl, html: live.html, deps: (source() && source().deps) || null };
+    const editStartedAt = Date.now();
     if (!H.applyPane(pane, next)) throw new Error('Could not write to the ' + (pane === 'html' ? 'HTML' : 'lists') + ' editor pane.');
     const agent = String(args._agent || 'An agent');
+    const wantVerify = !!(args.after_edit_verify || args.afterEditVerify);
+    const wantRollback = !!(args.rollback_on_error || args.rollbackOnError);
+    let verification = undefined;
+    if (wantVerify) {
+      const afterSource = {
+        name: beforeSource.name,
+        dsl: pane === 'dsl' ? next : live.dsl,
+        html: pane === 'html' ? next : live.html,
+        deps: beforeSource.deps
+      };
+      const wantReload = args.reload_preview !== undefined ? !!args.reload_preview : (args.reloadPreview !== undefined ? !!args.reloadPreview : true);
+      verification = await verifyStateForAgent({
+        reload_preview: wantReload,
+        settle_ms: args.settle_ms != null ? args.settle_ms : args.settleMs,
+        min_severity: 'warn'
+      }, {
+        beforeSource,
+        overrideSource: afterSource,
+        sinceMs: editStartedAt,
+        defaultSettleMs: 120,
+        softReloadPermission: true
+      });
+      if (wantRollback && verification.hasBlockingErrors) {
+        H.applyPane(pane, current);
+        H.toast(agent + ' edit rolled back: new verification error(s) detected.', 6000);
+        return { ok: false, pane, applied: false, rolledBack: true, saved: false, lines: String(current).split('\n').length, verification };
+      }
+    }
     let saved = false;
     if (args.save) {
       const saveRes = await saveForAgent();
       saved = !!(saveRes && saveRes.ok);
     }
     H.toast(agent + ' edited the ' + (pane === 'html' ? 'HTML' : 'lists') + ' panel' + (args.note ? ': ' + String(args.note).slice(0, 80) : '') + (saved ? ' (Save triggered)' : ' (Ctrl+Z undoes)'), 5000);
-    return { ok: true, pane, applied: true, saved, lines: next.split('\n').length };
+    const out = { ok: true, pane, applied: true, saved, lines: next.split('\n').length };
+    if (verification) { out.rolledBack = false; out.verification = verification; }
+    return out;
   }
   async function saveForAgent() {
     bridgeCfg();
@@ -476,7 +579,14 @@
     const p = D.makeProposal({ id: 'p' + (++S.seq), pane, current, new_text: args.new_text, edits: args.edits, note: args.note, agent: args._agent });
     p.slug = H.slug(); S.proposals.unshift(p);
     H.toast((p.agent || 'An agent') + ' proposed a change to the ' + (pane === 'html' ? 'HTML' : 'lists') + ' panel. Review it in Weld, Dev tab.', 7000); draw();
-    return { id: p.id, status: 'pending', message: 'Queued. The user must review and accept it in Weld; check weld_proposal_status for the outcome.' };
+    const out = { id: p.id, status: 'pending', message: 'Queued. The user must review and accept it in Weld; check weld_proposal_status for the outcome.' };
+    if (args.verify || args.after_edit_verify || args.afterEditVerify) {
+      const deps = (source() && source().deps) || null;
+      const beforeSource = { name: p.slug || '', dsl: live.dsl, html: live.html, deps };
+      const afterSource = { name: p.slug || '', dsl: pane === 'dsl' ? p.after : live.dsl, html: pane === 'html' ? p.after : live.html, deps };
+      out.verification = D.verifyGeneratorState(afterSource, { beforeSource, consoleAvailable: false });
+    }
+    return out;
   }
   function reviewProposal(p) { S.view = { kind: 'proposal', id: p.id, title: (p.agent || 'agent') + ' proposes a change to the ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel of ' + p.slug + (p.note ? ': ' + p.note : ''), panes: [[p.pane === 'html' ? 'HTML panel' : 'Lists panel', p.before, p.after]] }; draw(); }
   function acceptProposal(p) {

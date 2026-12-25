@@ -232,6 +232,49 @@ const gate = D.gateReport(P.analyze({ dsl: 'output\n  [missing]\n', html: '<p>[o
 assert.equal(gate.count, 1); assert.match(gate.lines[0], /missing/);
 assert.equal(D.gateReport(P.analyze({ dsl: 'output\n  ok\n' }), 'warn').count, 0);
 
+// ---- Perchance syntax guards & one-round-trip verify ------------------------------
+const cleanSyntax = D.checkPerchanceSyntax({ dsl: DSL, html: '<style>.box { color: red; }</style>' + HTML });
+assert.equal(cleanSyntax.ok, true, JSON.stringify(cleanSyntax.violations));
+
+const curlyBug = D.checkPerchanceSyntax({
+  dsl: '// top comment\n$meta\n  title = Ok\noutput\n  A {animal} and {1-20} {a} {big|small} {unknown.selectOne}\nanimal\n  fox\n',
+  html: '<p>{animal} and [\\u003cb>escaped\\u003c/b>] and [1 < 2 ? "ok" : "no"]</p><script>const obj = { animal };</script>'
+});
+assert.equal(curlyBug.ok, false);
+assert.equal(curlyBug.counts.error, 0);
+assert.equal(curlyBug.counts.warn, 3, 'flags {animal} in DSL, {unknown.selectOne} in DSL, and {animal} in HTML markup without false positives on {1-20}, {a}, {big|small}, \\u003c, <, or <script>');
+assert.ok(curlyBug.violations.every(v => v.id === 'curly-list-ref'));
+
+const metaAndHtmlBugs = D.checkPerchanceSyntax({
+  dsl: 'helper = {import:weld-skybridge-plugin}\n$meta\n  title = Broken\noutput\n  [unclosed\n',
+  html: '<div>[x ? "<b>boom</b>" : ""]</div>'
+});
+assert.equal(metaAndHtmlBugs.ok, false);
+assert.ok(metaAndHtmlBugs.violations.some(v => v.id === 'misplaced-meta' && v.severity === 'error'));
+assert.ok(metaAndHtmlBugs.violations.some(v => v.id === 'unclosed-square-block' && v.pane === 'dsl'));
+assert.ok(metaAndHtmlBugs.violations.some(v => v.id === 'html-tag-in-square' && v.pane === 'html'));
+
+// Line-shift invariance: inserting lines above an existing warning must not report it as newly introduced
+const baseSrc = { name: 'zoo', dsl: 'output\n  [ghostRef]\nanimal\n  pig\n', html: '<p>[output]</p>' };
+const shiftedCleanEdit = { name: 'zoo', dsl: '$meta\n  title = Zoo\n  description = Added header\noutput\n  [ghostRef] [animal]\nanimal\n  pig\n', html: '<p>[output]</p>' };
+const vClean = D.verifyGeneratorState(shiftedCleanEdit, { beforeSource: baseSrc });
+assert.equal(vClean.findingsDelta.introducedCount, 0, 'shifted pre-existing warning is not counted as newly introduced');
+assert.equal(vClean.ok, true);
+
+const vBroken = D.verifyGeneratorState(
+  { name: 'zoo', dsl: 'output\n  {animal}\nanimal\n  pig\n', html: '<p>[output]</p>' },
+  {
+    beforeSource: { name: 'zoo', dsl: 'output\n  [animal]\nanimal\n  pig\n', html: '<p>[output]</p>' },
+    previewConsole: [{ t: 100, level: 'error', text: 'old stale error' }, { t: 500, level: 'uncaught', text: 'ReferenceError: boom' }],
+    consoleSinceMs: 400
+  }
+);
+assert.equal(vBroken.ok, false);
+assert.equal(vBroken.hasBlockingErrors, true);
+assert.equal(vBroken.syntaxGuards.introducedCount, 1);
+assert.equal(vBroken.syntaxGuards.introduced[0].id, 'curly-list-ref');
+assert.equal(vBroken.consoleErrors.totalErrors, 1, 'filters out stale console errors before consoleSinceMs');
+
 // ---- bridge tool table ------------------------------------------------------------------
 const names = D.BRIDGE_TOOLS.map(t => t.name);
 assert.equal(new Set(names).size, names.length);
@@ -240,4 +283,4 @@ D.BRIDGE_TOOLS.forEach(t => {
   if (t.run) assert.ok(box.names.includes(t.run), t.name + ' maps to a real toolbox tool');
 });
 assert.equal(D.BRIDGE_TOOLS.filter(t => !t.readOnly).map(t => t.name).join(), 'weld_propose_edit,weld_apply_edit,weld_save,weld_dom_action,weld_eval,weld_navigate,weld_storage,weld_reload_preview', 'write-capable tools are explicitly enumerated and opt-in gated');
-console.log('Dev core: refactoring, proposals, folder sync, agent hand-off and tool table passed');
+console.log('Dev core: refactoring, proposals, syntax guards, folder sync, agent hand-off and tool table passed');

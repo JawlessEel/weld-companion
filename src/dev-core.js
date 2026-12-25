@@ -507,6 +507,227 @@
     return { count: list.length, lines: list.slice(0, 6).map(f => '• ' + f.pane + (f.line ? ' line ' + f.line : '') + ': ' + f.message), more: Math.max(0, list.length - 6) };
   }
 
+  // --------------------------------------------- Perchance syntax & verify hook
+  const PERCH_CHAIN_SELECTORS = new Set([
+    'selectOne', 'selectMany', 'selectUnique', 'evaluateItem', 'consumableList',
+    'joinItems', 'getLength', 'pluralForm', 'singularForm', 'pastTense',
+    'presentTense', 'futureTense', 'upperCase', 'lowerCase', 'sentenceCase', 'titleCase'
+  ]);
+  function checkPerchanceSyntax(input) {
+    input = input || {};
+    const dsl = String(input.dsl == null ? '' : input.dsl);
+    const html = input.html == null ? null : String(input.html);
+    const parsed = P.parseDsl(dsl);
+    const violations = [];
+    const add = (id, severity, pane, line, message, hint) => {
+      violations.push({ id, severity, pane, line: line || 0, message, hint: hint || undefined });
+    };
+
+    const definedNames = new Set();
+    parsed.lists.forEach(n => { if (n.name && !n.name.startsWith('$')) definedNames.add(n.name); });
+    parsed.functions.forEach(f => { if (f.name) definedNames.add(f.name); });
+    parsed.nodes.forEach(n => { if (n.top && n.kind === 'assign' && n.name) definedNames.add(n.name); });
+
+    // 1. Leading $meta integrity (must be top-most non-comment declaration; at most one $meta block)
+    const topNodes = parsed.nodes.filter(n => n.top && n.kind !== 'comment');
+    const metaNodes = topNodes.filter(n => n.kind === 'special' && n.name === '$meta');
+    if (metaNodes.length > 1) {
+      add('duplicate-meta', 'warn', 'dsl', metaNodes[1].line,
+        'Multiple $meta blocks found (second on line ' + metaNodes[1].line + '); Perchance only reads a single leading $meta block.',
+        'Merge metadata fields into one $meta block at the top of the lists panel.');
+    }
+    if (metaNodes.length >= 1 && topNodes[0] !== metaNodes[0]) {
+      const firstLabel = topNodes[0].name || oneLine(topNodes[0].text, 30);
+      add('misplaced-meta', 'error', 'dsl', metaNodes[0].line,
+        '$meta appears on line ' + metaNodes[0].line + ' after "' + firstLabel + '" (line ' + topNodes[0].line + '); Perchance requires $meta at the top of the lists panel.',
+        'Move the $meta block above all imports, lists, and functions.');
+    }
+
+    function matchCurlyListRef(rawContent) {
+      const c = String(rawContent == null ? '' : rawContent).trim();
+      if (!c || /^import\s*:/.test(c)) return null;
+      if (P.splitTop(c, '|').length > 1) return null;
+      if (/^-?\d+\s*-\s*-?\d+$/.test(c) || /^[A-Za-z]\s*-\s*[A-Za-z]$/.test(c) || /^[aAsS]$/.test(c)) return null;
+      const body = P.splitOdds(c).body.trim();
+      const m = /^([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*)(?:\([^()]*\))?)*$/.exec(body);
+      if (!m) return null;
+      const head = m[1];
+      const segs = body.split('.').slice(1).map(s => s.replace(/\(.*$/, '').trim()).filter(Boolean);
+      if (definedNames.has(head) || segs.some(s => PERCH_CHAIN_SELECTORS.has(s))) return { raw: c, head };
+      return null;
+    }
+
+    function inSpecialMeta(n) {
+      for (let p = n.parent; p; p = p.parent) {
+        if (p.name === '$meta' || p.name === '$preprocess' || p.name === '$postprocess') return true;
+      }
+      return false;
+    }
+
+    // 2. DSL panel: {listName} curly-vs-square trap and unclosed [square blocks]
+    parsed.nodes.forEach(n => {
+      if (!(n.kind === 'item' || n.kind === 'assign' || (n.kind === 'special' && n.name === '$output')) || inSpecialMeta(n)) return;
+      const text = n.kind === 'item' ? n.text : (n.value || '');
+      const sq = P.squareBlocks(text);
+      sq.unclosed.forEach(() => {
+        add('unclosed-square-block', 'error', 'dsl', n.line,
+          'Unclosed "[" square block on line ' + n.line + '.',
+          'Close the matching "]" or escape a literal bracket as \\[.');
+      });
+      P.curlyBlocks(text).forEach(cb => {
+        const hit = matchCurlyListRef(cb.content);
+        if (hit) {
+          add('curly-list-ref', 'warn', 'dsl', n.line,
+            '"{' + hit.raw + '}" uses curly braces instead of square brackets; Perchance prints it literally instead of evaluating "' + hit.head + '".',
+            'Write [' + hit.raw + '] to evaluate a Perchance list or expression.');
+        }
+      });
+    });
+
+    // 3. HTML panel markup (outside <script>, <style>, and HTML comments)
+    if (html != null) {
+      const reg = htmlRegionsFor(html);
+      const maskedMarkup = reg.masked.replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ' '));
+      const sq = P.squareBlocks(maskedMarkup);
+      sq.unclosed.forEach(pos => {
+        const ln = P.lineOf(html, pos);
+        add('unclosed-square-block', 'error', 'html', ln,
+          'Unclosed "[" square block in HTML markup on line ' + ln + '.',
+          'Close the matching "]" or escape a literal bracket as \\[.');
+      });
+      sq.blocks.forEach(b => {
+        if (b.end - b.start > 4000) return;
+        if (/<\/?[A-Za-z][A-Za-z0-9-]*\b[^>]*>/.test(b.content)) {
+          const ln = P.lineOf(html, b.start);
+          add('html-tag-in-square', 'error', 'html', ln,
+            'Literal HTML tag inside a [square block] in the HTML panel breaks DOM parsing before Perchance runs.',
+            'Escape "<" as \\u003c inside [square blocks] or move HTML construction into the lists panel.');
+        }
+      });
+      P.curlyBlocks(maskedMarkup).forEach(cb => {
+        const hit = matchCurlyListRef(cb.content);
+        if (hit) {
+          const ln = P.lineOf(html, cb.start);
+          add('curly-list-ref', 'warn', 'html', ln,
+            '"{' + hit.raw + '}" in the HTML panel uses curly braces instead of square brackets; Perchance prints it literally instead of evaluating "' + hit.head + '".',
+            'Write [' + hit.raw + '] to evaluate a Perchance list or expression.');
+        }
+      });
+    }
+
+    const counts = {
+      error: violations.filter(v => v.severity === 'error').length,
+      warn: violations.filter(v => v.severity === 'warn').length
+    };
+    return { ok: counts.error === 0 && counts.warn === 0, counts, violations };
+  }
+
+  function diffFindings(beforeList, afterList) {
+    const bList = Array.isArray(beforeList) ? beforeList : [];
+    const aList = Array.isArray(afterList) ? afterList : [];
+    const fp = f => [f.id || '', f.severity || '', f.pane || '', f.message || ''].join('\u0000');
+    const bCounts = new Map(), aCounts = new Map();
+    bList.forEach(f => { const k = fp(f); bCounts.set(k, (bCounts.get(k) || 0) + 1); });
+    aList.forEach(f => { const k = fp(f); aCounts.set(k, (aCounts.get(k) || 0) + 1); });
+    const introduced = [], resolved = [];
+    aList.forEach(f => {
+      const k = fp(f), rem = bCounts.get(k) || 0;
+      if (rem > 0) bCounts.set(k, rem - 1);
+      else introduced.push(f);
+    });
+    bList.forEach(f => {
+      const k = fp(f), rem = aCounts.get(k) || 0;
+      if (rem > 0) aCounts.set(k, rem - 1);
+      else resolved.push(f);
+    });
+    return { introduced, resolved, introducedCount: introduced.length, resolvedCount: resolved.length };
+  }
+
+  function verifyGeneratorState(currentSource, options) {
+    options = options || {};
+    if (!currentSource || currentSource.dsl == null) throw new Error('No generator is loaded.');
+    const minSev = options.min_severity || 'warn';
+    const maxRank = SEVERITY_RANK[minSev] == null ? 1 : SEVERITY_RANK[minSev];
+    const slim = f => ({ id: f.id || undefined, severity: f.severity, pane: f.pane, line: f.line, message: f.message, hint: f.hint || undefined });
+
+    const curAnalysis = P.analyze({ name: currentSource.name, dsl: currentSource.dsl, html: currentSource.html, deps: currentSource.deps || null });
+    const curFiltered = curAnalysis.findings.filter(f => SEVERITY_RANK[f.severity] <= maxRank).map(slim);
+    const curSyntax = checkPerchanceSyntax(currentSource);
+
+    let findingsDelta = null;
+    let syntaxDelta = null;
+    if (options.beforeSource && options.beforeSource.dsl != null) {
+      const prevAnalysis = P.analyze({ name: options.beforeSource.name || currentSource.name, dsl: options.beforeSource.dsl, html: options.beforeSource.html, deps: options.beforeSource.deps || null });
+      const prevFiltered = prevAnalysis.findings.filter(f => SEVERITY_RANK[f.severity] <= maxRank).map(slim);
+      const fd = diffFindings(prevFiltered, curFiltered);
+      findingsDelta = {
+        countsBefore: prevAnalysis.counts,
+        countsAfter: curAnalysis.counts,
+        introducedCount: fd.introducedCount,
+        resolvedCount: fd.resolvedCount,
+        introduced: fd.introduced.slice(0, 40),
+        resolved: fd.resolved.slice(0, 40)
+      };
+      const prevSyntax = checkPerchanceSyntax(options.beforeSource);
+      const sd = diffFindings(prevSyntax.violations, curSyntax.violations);
+      syntaxDelta = {
+        introducedCount: sd.introducedCount,
+        resolvedCount: sd.resolvedCount,
+        introduced: sd.introduced,
+        resolved: sd.resolved
+      };
+    }
+
+    const sinceMs = Number(options.consoleSinceMs) || 0;
+    const includeWarn = !!options.includeConsoleWarn;
+    const filterConsole = list => (Array.isArray(list) ? list : []).filter(e => {
+      if (!e || typeof e !== 'object') return false;
+      const lvl = String(e.level || '');
+      const keep = lvl === 'error' || lvl === 'uncaught' || (includeWarn && lvl === 'warn');
+      if (!keep) return false;
+      return !sinceMs || (Number(e.t) || 0) >= sinceMs;
+    }).slice(-40);
+
+    const topConsole = filterConsole(options.topConsole);
+    const previewConsole = filterConsole(options.previewConsole);
+    const totalConsoleErrors = topConsole.filter(e => e.level !== 'warn').length + previewConsole.filter(e => e.level !== 'warn').length;
+
+    const hasNewErrors = findingsDelta
+      ? (findingsDelta.introduced.some(f => f.severity === 'error') || syntaxDelta.introduced.some(v => v.severity === 'error') || totalConsoleErrors > 0)
+      : (curAnalysis.counts.error > 0 || curSyntax.counts.error > 0 || totalConsoleErrors > 0);
+    const hasNewWarnings = findingsDelta
+      ? (findingsDelta.introduced.some(f => f.severity === 'warn') || syntaxDelta.introduced.some(v => v.severity === 'warn'))
+      : (curSyntax.counts.warn > 0);
+
+    return {
+      ok: !hasNewErrors && !hasNewWarnings,
+      hasBlockingErrors: hasNewErrors,
+      generator: currentSource.name || '',
+      counts: curAnalysis.counts,
+      findings: curFiltered.slice(0, 60),
+      findingsTruncated: curFiltered.length > 60,
+      findingsDelta,
+      syntaxGuards: Object.assign({
+        ok: curSyntax.ok,
+        counts: curSyntax.counts,
+        violations: curSyntax.violations.slice(0, 40)
+      }, syntaxDelta ? {
+        introducedCount: syntaxDelta.introducedCount,
+        resolvedCount: syntaxDelta.resolvedCount,
+        introduced: syntaxDelta.introduced,
+        resolved: syntaxDelta.resolved
+      } : {}),
+      consoleErrors: {
+        available: options.consoleAvailable !== false,
+        sinceMs: sinceMs || undefined,
+        totalErrors: totalConsoleErrors,
+        top: topConsole,
+        preview: previewConsole,
+        previewError: options.previewConsoleError || undefined
+      }
+    };
+  }
+
   // --------------------------------------------------- bridge tool definitions
   const paneEnum = { type: 'string', enum: ['dsl', 'html'], description: 'dsl = the lists panel, html = the HTML panel' };
   const BRIDGE_TOOLS = [
@@ -520,9 +741,10 @@
     { name: 'weld_get_imports', description: 'Imported generators and their sizes (full tree only if it has been loaded in Weld).', inputSchema: { type: 'object', properties: {} }, readOnly: true, run: 'get_imports' },
     { name: 'weld_get_html_map', description: 'Structure of the HTML panel: element ids, functions, root.* use, storage, hosts. Useful when the panel is too big to read.', inputSchema: { type: 'object', properties: {} }, readOnly: true, run: 'get_html_map' },
     { name: 'weld_sample', description: 'Re-roll the generator through its own update() and return the results plus variety statistics. Only runs when the user has the generator open in Weld; may be refused for chat/AI generators.', inputSchema: { type: 'object', properties: { count: { type: 'integer', minimum: 5, maximum: 100 } } }, readOnly: true },
-    { name: 'weld_propose_edit', description: 'Propose a change to one panel. NOTHING is applied: the user reviews a diff in Weld and accepts or rejects it. Send either new_text (the complete new panel) or edits (line ranges to replace; end_line = start_line-1 inserts). The editor must be open.', inputSchema: { type: 'object', properties: { pane: paneEnum, new_text: { type: 'string' }, edits: { type: 'array', items: { type: 'object', properties: { start_line: { type: 'integer' }, end_line: { type: 'integer' }, text: { type: 'string' } }, required: ['start_line', 'end_line', 'text'] } }, note: { type: 'string', description: 'Why, in one or two sentences, shown to the user.' } }, required: ['pane'] }, readOnly: false },
+    { name: 'weld_propose_edit', description: 'Propose a change to one panel. NOTHING is applied: the user reviews a diff in Weld and accepts or rejects it. Send either new_text (the complete new panel) or edits (line ranges to replace; end_line = start_line-1 inserts). The editor must be open.', inputSchema: { type: 'object', properties: { pane: paneEnum, new_text: { type: 'string' }, edits: { type: 'array', items: { type: 'object', properties: { start_line: { type: 'integer' }, end_line: { type: 'integer' }, text: { type: 'string' } }, required: ['start_line', 'end_line', 'text'] } }, note: { type: 'string', description: 'Why, in one or two sentences, shown to the user.' }, verify: { type: 'boolean', description: 'Run static Perchance syntax-guard and findings-delta verification on the proposed candidate without applying it.' } }, required: ['pane'] }, readOnly: false },
     { name: 'weld_proposal_status', description: 'Check a proposal: pending, applied, rejected or stale.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, readOnly: true },
-    { name: 'weld_apply_edit', description: 'Directly apply an edit to the open generator\'s DSL or HTML panel via CodeMirror (Ctrl+Z still undoes). Optionally triggers Perchance Save. Requires "Let agents edit & save directly" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { pane: paneEnum, new_text: { type: 'string' }, edits: { type: 'array', items: { type: 'object', properties: { start_line: { type: 'integer' }, end_line: { type: 'integer' }, text: { type: 'string' } }, required: ['start_line', 'end_line', 'text'] } }, save: { type: 'boolean', description: 'Trigger Perchance Save (Ctrl/Cmd+S) after applying.' }, note: { type: 'string', description: 'Short summary shown in a toast.' } }, required: ['pane'] }, readOnly: false },
+    { name: 'weld_apply_edit', description: 'Directly apply an edit to the open generator\'s DSL or HTML panel via CodeMirror (Ctrl+Z still undoes). Optionally runs one-round-trip post-edit verification (findings delta, Perchance syntax guards, fresh preview console errors, and optional auto-rollback) and/or triggers Perchance Save. Requires "Let agents edit & save directly" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { pane: paneEnum, new_text: { type: 'string' }, edits: { type: 'array', items: { type: 'object', properties: { start_line: { type: 'integer' }, end_line: { type: 'integer' }, text: { type: 'string' } }, required: ['start_line', 'end_line', 'text'] } }, save: { type: 'boolean', description: 'Trigger Perchance Save (Ctrl/Cmd+S) after applying.' }, note: { type: 'string', description: 'Short summary shown in a toast.' }, after_edit_verify: { type: 'boolean', description: 'Atomically verify findings delta, Perchance syntax guards ([list] vs {list}, leading $meta, HTML tags in [blocks]), and fresh preview console errors in one round-trip.' }, reload_preview: { type: 'boolean', description: 'When after_edit_verify is enabled and webpage/sample permissions allow, call update() in #outputIframeEl before reading fresh console errors (default true).' }, settle_ms: { type: 'integer', minimum: 0, maximum: 2000, description: 'Milliseconds to wait after preview update() before capturing console errors (default 120).' }, rollback_on_error: { type: 'boolean', description: 'When after_edit_verify is enabled, automatically restore the pre-edit panel text (and skip Save) if new blocking syntax/finding/runtime errors are introduced.' } }, required: ['pane'] }, readOnly: false },
+    { name: 'weld_verify_state', description: 'One-round-trip verification of the open generator: static findings, Perchance syntax-guard checks ([nestedList] vs {nestedList}, leading $meta placement, unescaped HTML tags in [square blocks], unclosed brackets), and fresh console/uncaught errors from the top page and #outputIframeEl preview.', inputSchema: { type: 'object', properties: { min_severity: { type: 'string', enum: ['error', 'warn', 'info'], description: 'Minimum static finding severity to include (default warn).' }, include_console: { type: 'boolean', description: 'Include captured error/uncaught console entries from top and preview frames (default true).' }, include_console_warn: { type: 'boolean', description: 'Also include console.warn entries in consoleErrors (default false).' }, console_since_ms: { type: 'number', description: 'Only include console entries with timestamp >= this epoch millisecond value.' }, reload_preview: { type: 'boolean', description: 'Re-run update() in #outputIframeEl before collecting fresh console errors (requires webpage control or sample permission; default false).' }, settle_ms: { type: 'integer', minimum: 0, maximum: 2000, description: 'Milliseconds to wait after reload_preview before reading console errors (default 150).' } } }, readOnly: true },
     { name: 'weld_save', description: 'Trigger Perchance\'s built-in Save (Ctrl/Cmd+S) on the open generator editor. Requires "Let agents edit & save directly" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: {} }, readOnly: false },
     { name: 'weld_page_info', description: 'Inspect the live Perchance webpage: URL, title, slug, editor mode, preview iframe status, and current rendered output text.', inputSchema: { type: 'object', properties: { include_output: { type: 'boolean', description: 'Include rendered preview output text (default true).' } } }, readOnly: true },
     { name: 'weld_dom_query', description: 'Query DOM elements in the generator preview iframe or top Perchance page by CSS selector.', inputSchema: { type: 'object', properties: { selector: { type: 'string', description: 'CSS selector to query.' }, target: { type: 'string', enum: ['preview', 'top'], description: 'Where to query: preview (generator sandbox iframe, default) or top (Perchance host page).' }, limit: { type: 'integer', minimum: 1, maximum: 100 }, include_html: { type: 'boolean', description: 'Include truncated outerHTML for each match.' } }, required: ['selector'] }, readOnly: true },
@@ -540,6 +762,7 @@
     findUsages, rename, replaceIdentifiers, validName, compareSamples,
     applyLineEdits, makeProposal, proposalState,
     safeSlug, folderPaths, syncPlan, normForCompare,
-    agentTaskMode, buildAgentIssue, pushBranchName, gateReport
+    agentTaskMode, buildAgentIssue, pushBranchName, gateReport,
+    checkPerchanceSyntax, diffFindings, verifyGeneratorState
   };
 });

@@ -22,11 +22,11 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
 }
 
 (async () => {
-  // 1. Verify all 22 tools exist in BRIDGE_TOOLS
+  // 1. Verify all 23 tools exist in BRIDGE_TOOLS
   const names = Dev.BRIDGE_TOOLS.map(t => t.name);
-  assert.equal(names.length, 22, 'expected 22 bridge tools');
+  assert.equal(names.length, 23, 'expected 23 bridge tools');
   for (const expected of [
-    'weld_apply_edit', 'weld_save', 'weld_page_info', 'weld_dom_query',
+    'weld_apply_edit', 'weld_verify_state', 'weld_save', 'weld_page_info', 'weld_dom_query',
     'weld_dom_action', 'weld_eval', 'weld_navigate', 'weld_storage',
     'weld_console', 'weld_reload_preview'
   ]) {
@@ -42,13 +42,13 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
   assert.equal(health.status, 200);
   const healthJson = JSON.parse(health.text);
   assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.tools, 22);
+  assert.equal(healthJson.tools, 23);
   assert.ok(!health.text.includes(TOKEN), '/health must never leak token');
 
   // Probe live Weld bridge
   const probed = await probePort(port);
   assert.equal(probed.state, 'weld');
-  assert.equal(probed.health.tools, 22);
+  assert.equal(probed.health.tools, 23);
 
   // Wrong token & foreign origin checks
   assert.equal((await raw(port, { path: '/plugin/BADTOKEN/tools' })).status, 404);
@@ -58,11 +58,13 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
   const manifestRes = await raw(port, { path: '/plugin/' + TOKEN + '/manifest.json' });
   assert.equal(manifestRes.status, 200);
   const manifest = JSON.parse(manifestRes.text);
-  assert.equal(manifest.tool_count, 22);
+  assert.equal(manifest.tool_count, 23);
   assert.ok(manifest.protocols.includes('rest-openapi'));
   assert.equal(manifest.tools.find(t => t.name === 'weld_dom_action').annotations.destructiveHint, true);
   assert.equal(manifest.tools.find(t => t.name === 'weld_eval').annotations.destructiveHint, true);
   assert.equal(manifest.tools.find(t => t.name === 'weld_propose_edit').annotations.destructiveHint, false);
+  assert.equal(manifest.tools.find(t => t.name === 'weld_verify_state').annotations.readOnlyHint, true);
+  assert.equal(manifest.tools.find(t => t.name === 'weld_verify_state').annotations.destructiveHint, false);
 
   const openapiRes = await raw(port, { path: '/plugin/' + TOKEN + '/openapi.json' });
   assert.equal(openapiRes.status, 200);
@@ -70,6 +72,7 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
   assert.equal(openapi.openapi, '3.1.0');
   assert.ok(openapi.paths['/plugin/{token}/call/weld_eval']);
   assert.ok(openapi.paths['/plugin/{token}/call/weld_apply_edit']);
+  assert.ok(openapi.paths['/plugin/{token}/call/weld_verify_state']);
 
   // REST tool call (offline status + primer + unknown tool)
   const statusCall = await raw(port, { method: 'POST', path: '/plugin/' + TOKEN + '/call/weld_status', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -127,7 +130,7 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
     const res = await runSetup({ configFile: cfgFile, outDir, rootDir: path.resolve(__dirname, '..'), port: 18766 });
     assert.equal(res.ok, true);
     assert.equal(res.port, 18766);
-    assert.equal(res.toolCount, 22);
+    assert.equal(res.toolCount, 23);
     const savedCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
     assert.match(savedCfg.token, /^[0-9a-f]{48}$/);
     for (const fname of ['mcp-stdio.json', 'codex-config.toml', 'claude-code-command.txt', 'plugin-manifest.json', 'openapi-plugin.json', 'mac-launchd.plist', 'windows-scheduled-task.ps1']) {
@@ -143,7 +146,7 @@ function raw(port, { method = 'GET', path: p, headers = {}, body }) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
-  console.log('Plugin setup, REST/OpenAPI bridge endpoints, and 22-tool contract tests passed');
+  console.log('Plugin setup, REST/OpenAPI bridge endpoints, and 23-tool contract tests passed');
 })().catch(err => {
   console.error(err);
   process.exit(1);

@@ -173,7 +173,7 @@ function createBridge(options) {
           res.sessionId = sid;
           return { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: version, capabilities: { tools: { listChanged: false } },
             serverInfo: { name: 'weld-bridge', title: 'Weld Companion bridge', version: VERSION },
-            instructions: 'Read and propose changes to the Perchance generator the user has open in Weld Companion. Call weld_get_primer first to learn Perchance syntax. weld_propose_edit never applies anything: the user reviews a diff and accepts or rejects it, then weld_proposal_status tells you the outcome.' } };
+            instructions: 'Read and propose changes to the Perchance generator the user has open in Weld Companion. Call weld_get_primer first to learn Perchance syntax. weld_propose_edit never applies anything: the user reviews a diff and accepts or rejects it, then weld_proposal_status tells you the outcome. Use weld_verify_state (or after_edit_verify on weld_apply_edit / verify on weld_propose_edit) to check findings deltas, Perchance syntax guards, and fresh preview console errors in one round-trip.' } };
         }
         case 'ping': return { jsonrpc: '2.0', id: msg.id, result: {} };
         case 'tools/list': return { jsonrpc: '2.0', id: msg.id, result: { tools: Dev.BRIDGE_TOOLS.map(mcpTool) } };

@@ -345,6 +345,77 @@ const norm = t => t.replace(/\r\n?/g, '\n');
   const smp = data(await call('weld_sample', { count: 10 })); assert.equal(smp.stats.n, 6); assert.ok(smp.samples.length <= 30);
   flag('allowSample', false);
 
+  // one-round-trip weld_verify_state + after_edit_verify + rollback_on_error + proposal verify
+  let previewConsoleEntries = [];
+  let previewReloads = 0;
+  let saveCalls = 0;
+  host.page = {
+    console: async () => ({ top: [], preview: previewConsoleEntries.slice() }),
+    reloadPreview: async () => { previewReloads++; if (host.onReloadPreview) host.onReloadPreview(); return { ok: true, reloaded: 'update' }; },
+    save: async () => { saveCalls++; return { ok: true }; }
+  };
+  const vReadOnly = data(await call('weld_verify_state', {}));
+  assert.equal(vReadOnly.ok, true);
+  assert.equal(vReadOnly.previewReloaded, false);
+  const vDeniedReload = await call('weld_verify_state', { reload_preview: true });
+  assert.equal(vDeniedReload.isError, true);
+  assert.match(vDeniedReload.content[0].text, /Let agents control the webpage/);
+
+  // proposal verify runs static delta without applying anything
+  const propVerify = data(await call('weld_propose_edit', {
+    pane: 'dsl',
+    new_text: 'output\n  {animal}\nanimal\n  pig\n',
+    verify: true
+  }));
+  assert.equal(propVerify.status, 'pending');
+  assert.equal(propVerify.verification.ok, false);
+  assert.equal(propVerify.verification.syntaxGuards.introduced[0].id, 'curly-list-ref');
+
+  // direct edit with after_edit_verify + permission gates + auto-rollback before save
+  const origLiveDsl = live.dsl;
+  assert.equal((await call('weld_apply_edit', { pane: 'dsl', new_text: 'output\n  ok\n' })).isError, true, 'direct edit gated by allowDirectEdit');
+  flag('allowDirectEdit', true);
+  flag('allowSample', true);
+  const goodDirect = data(await call('weld_apply_edit', {
+    pane: 'dsl',
+    new_text: '$meta\n  title = Zoo\noutput\n  [animal]\nanimal\n  pig\n  cow\n  fox\n',
+    after_edit_verify: true,
+    settle_ms: 10,
+    save: true
+  }));
+  assert.equal(goodDirect.ok, true);
+  assert.equal(goodDirect.applied, true);
+  assert.equal(goodDirect.rolledBack, false);
+  assert.equal(goodDirect.saved, true);
+  assert.equal(goodDirect.verification.ok, true);
+  assert.equal(goodDirect.verification.previewReloaded, true);
+  assert.equal(saveCalls, 1);
+
+  const preRollbackDsl = live.dsl;
+  host.onReloadPreview = () => { previewConsoleEntries.push({ t: Date.now() + 5, level: 'uncaught', text: 'SyntaxError: broken preview' }); };
+  const badDirect = data(await call('weld_apply_edit', {
+    pane: 'dsl',
+    new_text: 'animal\n  pig\n$meta\n  title = Misplaced\noutput\n  [animal]\n',
+    after_edit_verify: true,
+    rollback_on_error: true,
+    settle_ms: 10,
+    save: true
+  }));
+  assert.equal(badDirect.ok, false);
+  assert.equal(badDirect.applied, false);
+  assert.equal(badDirect.rolledBack, true);
+  assert.equal(badDirect.saved, false, 'Save must be skipped when rollback_on_error triggers');
+  assert.equal(saveCalls, 1, 'no extra save call fired');
+  assert.equal(live.dsl, preRollbackDsl, 'editor restored to exact pre-edit text');
+  assert.ok(badDirect.verification.syntaxGuards.introduced.some(v => v.id === 'misplaced-meta'));
+  assert.equal(badDirect.verification.consoleErrors.totalErrors, 1);
+  host.onReloadPreview = null;
+  previewConsoleEntries = [];
+  live.dsl = origLiveDsl;
+  delete host.page;
+  flag('allowDirectEdit', false);
+  flag('allowSample', false);
+
   // disconnect and reconnect do not duplicate poll loops
   const before = bridge.clients.size;
   click('Disconnect'); assert.equal(dev.state.B.running, false);
