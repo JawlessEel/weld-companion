@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const C = require('../src/backup-core.js');
 
-const src = fs.readFileSync('weld-companion.user.js', 'utf8');
+const src = fs.readFileSync('weld-companion.user.js', 'utf8').replace(/\r\n/g, '\n');
 const from = src.indexOf('  window.weldProjectHost = {'), to = src.indexOf('\n  };\n', from);
 assert.ok(from > 0 && to > from, 'weldProjectHost literal not found');
 const literal = src.slice(from + '  window.weldProjectHost = '.length, to + 4);
