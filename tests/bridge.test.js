@@ -156,7 +156,41 @@ function raw(port, { method = 'GET', path, headers = {}, body }) {
   const resumedPoll = await raw(port, { path: '/weld/TESTTOKEN/poll?cid=paused-tab&slug=paused&mode=view&wait=0.01' });
   assert.deepEqual(JSON.parse(resumedPoll.text).commands, [], 'expired queued commands are never delivered');
 
-  // Weld-channel hygiene
+  // Weld-channel hygiene & buffered event push + long-poll wakeup
+  const forwarded = [];
+  const evBridge = createBridge({ token: 'EVTOK', onEvent: env => forwarded.push(env) });
+  const { port: evPort } = await evBridge.listen(0);
+  await raw(evPort, { path: '/weld/EVTOK/poll?cid=ev-tab-1&slug=dad-chat&mode=edit&wait=0.01' });
+  const evInit = await raw(evPort, { method: 'POST', path: '/mcp/EVTOK', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'ev-test' } } }) });
+  const evSid = evInit.headers['mcp-session-id'];
+  const tStart = Date.now();
+  const waitRpc = raw(evPort, {
+    method: 'POST',
+    path: '/mcp/EVTOK',
+    headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': evSid },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'weld_watch_events', arguments: { since_cursor: 'ev-0', types: ['preview_rendered'], wait_ms: 3000 } } })
+  });
+  setTimeout(() => {
+    raw(evPort, {
+      method: 'POST',
+      path: '/weld/EVTOK/events',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cid: 'ev-tab-1', slug: 'dad-chat', mode: 'edit', events: [{ type: 'preview_rendered', data: { source: 'update', token: 'secret' }, ts: Date.now() }] })
+    }).catch(() => {});
+  }, 50);
+  const waitRes = JSON.parse((await waitRpc).text).result;
+  const elapsed = Date.now() - tStart;
+  assert.equal(waitRes.isError, false);
+  assert.ok(elapsed < 1500, 'weld_watch_events woke immediately on matching event push');
+  const parsedWatch = JSON.parse(waitRes.content[0].text);
+  assert.equal(parsedWatch.events.length, 1);
+  assert.equal(parsedWatch.events[0].type, 'preview_rendered');
+  assert.equal(parsedWatch.events[0].data.token, '[REDACTED]');
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].spec, 'sep-3416');
+  assert.equal(forwarded[0].topic, 'events.preview_rendered');
+  await evBridge.close();
+
   assert.equal((await raw(port, { path: '/weld/WRONG/poll?cid=abcd' })).status, 404);
   assert.equal((await raw(port, { path: '/weld/TESTTOKEN/poll' })).status, 400, 'cid is required');
   const stale = await raw(port, { method: 'POST', path: '/weld/TESTTOKEN/reply', body: JSON.stringify({ id: 'unknown', ok: true }) });

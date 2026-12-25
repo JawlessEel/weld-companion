@@ -42,11 +42,47 @@ function createBridge(options) {
   const token = options.token || randomToken();
   const toolMs = Object.assign({}, TOOL_MS, options.toolMs || {});
   const clientTtl = options.clientTtl || CLIENT_TTL;
-  const clients = new Map();       // cid -> { cid, slug, mode, version, lastSeen, queue: [], waiter }
+  const clients = new Map();       // cid -> { cid, slug, mode, version, lastSeen, queue: [], waiter, events, eventWaiters }
   const pending = new Map();       // command id -> { resolve, timer, cid }
   const sessions = new Map();      // MCP session id -> { clientInfo, protocolVersion }
   let counter = 0;
   const log = options.log || (() => {});
+  const onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
+  const eventWebhookUrl = (typeof options.eventWebhookUrl === 'string' && options.eventWebhookUrl.trim())
+    ? (isLoopbackOrigin(options.eventWebhookUrl.trim()) ? options.eventWebhookUrl.trim() : '')
+    : '';
+
+  function forwardSep3416(entry, client) {
+    const envelope = {
+      spec: 'sep-3416',
+      topic: 'events.' + entry.type,
+      tabId: client.cid,
+      generator: entry.generator || client.slug || '',
+      cursor: entry.cursor,
+      ts: entry.ts,
+      data: entry.data
+    };
+    if (onEvent) { try { onEvent(envelope, client); } catch (e) {} }
+    if (eventWebhookUrl) {
+      try {
+        const u = new URL(eventWebhookUrl);
+        if (u.protocol === 'http:' && isLoopbackHost(u.host)) {
+          const payload = Buffer.from(JSON.stringify(envelope), 'utf8');
+          const req = http.request({
+            host: u.hostname,
+            port: Number(u.port) || 80,
+            path: u.pathname + u.search,
+            method: 'POST',
+            timeout: 2000,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': payload.length, 'X-Weld-Event-Topic': envelope.topic }
+          }, r => { r.resume(); });
+          req.on('error', () => {});
+          req.on('timeout', () => req.destroy());
+          req.end(payload);
+        }
+      } catch (e) {}
+    }
+  }
 
   // ---------------------------------------------------------------- weld clients
   function liveClients() { const now = Date.now(); return Array.from(clients.values()).filter(c => now - c.lastSeen < clientTtl).sort((a, b) => b.lastSeen - a.lastSeen); }
@@ -57,8 +93,11 @@ function createBridge(options) {
   }
   function touch(info) {
     let c = clients.get(info.cid);
-    if (!c) { c = { cid: info.cid, queue: [], waiter: null }; clients.set(info.cid, c); }
-    c.slug = info.slug || ''; c.mode = info.mode === 'edit' ? 'edit' : 'view'; c.version = info.version || ''; c.lastSeen = Date.now();
+    if (!c) { c = { cid: info.cid, queue: [], waiter: null, events: Dev.createEventBuffer(200), eventWaiters: new Set() }; clients.set(info.cid, c); }
+    if (info.slug !== undefined) c.slug = info.slug || '';
+    if (info.mode !== undefined) c.mode = info.mode === 'edit' ? 'edit' : 'view';
+    if (info.version !== undefined) c.version = info.version || '';
+    c.lastSeen = Date.now();
     return c;
   }
   function dispatch(client, tool, args, ms) {
@@ -151,6 +190,29 @@ function createBridge(options) {
       return textResult(reason + ' ' + JSON.stringify(status), true);
     }
     const send = Object.assign({}, args); delete send.tab; delete send.tabId; delete send._agent;   // the agent name comes from the MCP session, never from the caller
+    if (name === 'weld_watch_events') {
+      let snap = client.events.read(send);
+      const waitBudget = Math.min(15000, Math.max(0, Math.floor(Number(send.wait_ms)) || 0));
+      if (!snap.events.length && waitBudget > 0 && !send.clear) {
+        const wantTypes = Array.isArray(send.types) && send.types.length ? new Set(send.types.map(String)) : null;
+        await new Promise(resolve => {
+          const waiter = {
+            matches: entry => !wantTypes || wantTypes.has(entry.type),
+            wake() {
+              clearTimeout(timer);
+              client.eventWaiters.delete(waiter);
+              resolve();
+            }
+          };
+          const timer = setTimeout(() => { client.eventWaiters.delete(waiter); resolve(); }, waitBudget);
+          client.eventWaiters.add(waiter);
+        });
+        snap = client.events.read(send);
+      }
+      snap.tabId = client.cid;
+      snap.generator = client.slug;
+      return textResult(snap);
+    }
     if (name === 'weld_propose_edit' || name === 'weld_apply_edit') send._agent = (session && session.clientInfo && String(session.clientInfo.name || '').slice(0, 60)) || 'agent';
     const reply = await dispatch(client, name, send, toolMs[name] || toolMs.default);
     return reply.ok ? textResult(reply.result === undefined ? 'ok' : reply.result) : textResult(reply.error || 'Failed', true);
@@ -303,9 +365,43 @@ function createBridge(options) {
           p.resolve(body.ok ? { ok: true, result: body.result } : { ok: false, error: String(body.error || 'Failed').slice(0, 2000) });
           return send(res, 200, { ok: true });
         }
+        if (action === 'events' && req.method === 'POST') {
+          let body; try { body = JSON.parse(await readBody(req)); } catch (e) { return send(res, e.status || 400, { error: 'Bad JSON' }); }
+          const cid = String((body && body.cid) || '').slice(0, 64);
+          if (!/^[\w-]{4,64}$/.test(cid)) return send(res, 400, { error: 'cid required' });
+          const existing = clients.get(cid);
+          const c = touch({
+            cid,
+            slug: body.slug !== undefined ? String(body.slug || '').slice(0, 100) : (existing ? existing.slug : ''),
+            mode: body.mode !== undefined ? body.mode : (existing ? existing.mode : 'view'),
+            version: body.version !== undefined ? String(body.version || '').slice(0, 20) : (existing ? existing.version : '')
+          });
+          const incoming = Array.isArray(body.events) ? body.events.slice(0, 50) : [];
+          let accepted = 0;
+          for (const rawEv of incoming) {
+            if (!rawEv || typeof rawEv !== 'object') continue;
+            const entry = c.events.push({
+              type: rawEv.type,
+              data: rawEv.data,
+              ts: rawEv.ts,
+              generator: rawEv.generator || c.slug,
+              tabCursor: rawEv.cursor
+            });
+            if (entry) {
+              accepted++;
+              Array.from(c.eventWaiters).forEach(w => { if (w.matches(entry)) w.wake(); });
+              forwardSep3416(entry, c);
+            }
+          }
+          return send(res, 200, { ok: true, accepted, cursor: c.events.latestCursor() });
+        }
         if (action === 'bye' && req.method === 'POST') {
           let body = {}; try { body = JSON.parse(await readBody(req)); } catch (e) {}
-          if (body && clients.has(body.cid)) clients.delete(body.cid);
+          if (body && clients.has(body.cid)) {
+            const c = clients.get(body.cid);
+            if (c && c.eventWaiters) Array.from(c.eventWaiters).forEach(w => w.wake());
+            clients.delete(body.cid);
+          }
           return send(res, 200, { ok: true });
         }
         return send(res, 404, { error: 'Not found' });
@@ -321,7 +417,7 @@ function createBridge(options) {
   return {
     server, token, clients, sessions, pending,
     listen(port, host) { return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host || '127.0.0.1', () => resolve(server.address())); }); },
-    close() { return new Promise(resolve => { pending.forEach(p => { clearTimeout(p.timer); p.resolve({ ok: false, error: 'Bridge stopped' }); }); pending.clear(); clients.forEach(c => { if (c.waiter) c.waiter(null); }); if (server.closeAllConnections) server.closeAllConnections(); server.close(() => resolve()); }); }
+    close() { return new Promise(resolve => { pending.forEach(p => { clearTimeout(p.timer); p.resolve({ ok: false, error: 'Bridge stopped' }); }); pending.clear(); clients.forEach(c => { if (c.waiter) c.waiter(null); if (c.eventWaiters) Array.from(c.eventWaiters).forEach(w => w.wake()); }); if (server.closeAllConnections) server.closeAllConnections(); server.close(() => resolve()); }); }
   };
 }
 

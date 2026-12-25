@@ -137,5 +137,16 @@ const render = () => window.weldAgents.render(parent);
   assert.ok(!agentCard('my-helper'), 'custom agent removed from the list');
   assert.ok(!(saved.get('agents') || []).some(a => a.name === 'My Helper'), 'custom agent removed from storage');
 
+  // ---- Hook D UI: automatic diagnostic hooks toggle & render ----
+  assert.ok(window.weldAgents.hooks, 'hooks API exposed on window.weldAgents');
+  const onSaveToggle = walk(parent).find(n => n.tagName === 'input' && n.attrs['aria-label'] === 'Run diagnostic hook after Save');
+  assert.ok(onSaveToggle, 'onSave diagnostic checkbox rendered');
+  onSaveToggle.checked = true;
+  onSaveToggle.events.change();
+  assert.equal(saved.get('agentHooks').onSave, true, 'hook config persisted');
+  await window.weldAgents.hooks.controller.handleEvent({ type: 'save_completed', ts: Date.now() });
+  render();
+  assert.ok(textDump().includes('[save_completed]'), 'diagnostic summary rendered in hooks panel');
+
   console.log('Agents UI tests passed');
 })().catch(e => { console.error(e); process.exit(1); });

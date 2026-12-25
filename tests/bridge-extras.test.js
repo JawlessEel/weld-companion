@@ -25,6 +25,26 @@ assert.deepEqual(X.estimateTokens({ text: 'abcdef ghi' }).value, { tokens: 4, ch
 assert.equal(X.estimateTokens({ text: 5 }).reason, 'text-required');
 const rl = X.rateLimiter(2, 1000); assert.deepEqual([rl.allow('a', 0), rl.allow('a', 1), rl.allow('a', 2), rl.allow('b', 2), rl.allow('a', 1500)], [true, true, false, true, true]);
 
+// Hook C: action spec / call / emit validation & secret redaction
+assert.equal(X.checkActionSpec({ name: 'reroll_track', description: 'Re-roll track', readOnly: true, inputSchema: { type: 'object', properties: { seed: { type: 'number' } }, required: ['seed'] } }).ok, true);
+assert.equal(X.checkActionSpec({ name: 'BadName!' }).reason, 'bad-action-name');
+const callSpec = X.checkActionCall({ action: 'reroll_track', args: { seed: 42, ghToken: 'dummy_fixture_a', nested: { apiKey: 'dummy_fixture_b', safe: 'ok' } } });
+assert.equal(callSpec.ok, true);
+assert.equal(callSpec.args.ghToken, '[REDACTED]');
+assert.equal(callSpec.args.nested.apiKey, '[REDACTED]');
+assert.equal(callSpec.args.nested.safe, 'ok');
+const emitSpec = X.checkEmitEvent({ event: 'track:rendered', data: { bpm: 128, token: 'secret' } });
+assert.equal(emitSpec.ok, true);
+assert.equal(emitSpec.data.token, '[REDACTED]');
+assert.equal(X.checkEmitEvent({ event: 'BAD EVENT' }).reason, 'bad-event-name');
+
+const BC = require('../src/backup-core.js');
+const builtEnv = BC.buildBusEnvelope('weld:events', 'dad-chat-ranker', { event: 'tier_updated', count: 5 });
+assert.equal(builtEnv.ok, true);
+assert.deepEqual(builtEnv.envelope, { channel: 'weld:events', message: { generator: 'dad-chat-ranker', event: 'tier_updated', count: 5 } });
+assert.equal(BC.validateEnvelope('weld:actions', { generator: 'dad-chat-ranker', action: 'reroll' }).ok, true);
+assert.equal(BC.validateEnvelope('weld:actions', { action: 'reroll' }).reason, 'bad-generator');
+
 // anchor service
 const src = fs.readFileSync('weld-companion.user.js', 'utf8');
 const from = src.indexOf('var sbExtraLimit = null;'), to = src.indexOf('function sbHandleMessage(');

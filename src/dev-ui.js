@@ -309,6 +309,41 @@
   }
 
   // ------------------------------------------------------------ agent bridge
+  const eventBuf = D.createEventBuffer(200);
+  const eventPushQueue = [];
+  let eventPushTimer = null;
+  function flushEventPush() {
+    eventPushTimer = null;
+    if (!B.running || B.state !== 'connected' || !eventPushQueue.length) return;
+    const batch = eventPushQueue.splice(0, 50);
+    const live = H.isEdit() && H.live();
+    try {
+      H.request({
+        method: 'POST',
+        url: bridgeBase() + '/events',
+        data: JSON.stringify({ cid: B.cid, slug: H.slug() || '', mode: live ? 'edit' : 'view', version: H.version || '', events: batch }),
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 8000
+      }, () => {});
+    } catch (e) {}
+    if (eventPushQueue.length && !eventPushTimer) eventPushTimer = setTimeout(flushEventPush, 60);
+  }
+  function queueBridgeEventPush(entry) {
+    if (!entry) return;
+    eventPushQueue.push(entry);
+    if (eventPushQueue.length > 100) eventPushQueue.shift();
+    if (B.running && B.state === 'connected' && !eventPushTimer) eventPushTimer = setTimeout(flushEventPush, 35);
+  }
+  function recordTabEvent(type, data, meta) {
+    const entry = eventBuf.push(type, data, Object.assign({ generator: H.slug() || '' }, meta || {}));
+    if (entry) queueBridgeEventPush(entry);
+    return entry;
+  }
+  if (H.events && typeof H.events.subscribe === 'function') {
+    H.events.subscribe(ev => {
+      if (ev && ev.type) recordTabEvent(ev.type, ev.data, { ts: ev.ts, generator: ev.generator || H.slug() || '' });
+    });
+  }
   function bridgeCfg() { B.cfg = Object.assign({ url: 'http://127.0.0.1:8765', token: '', auto: false, allowSample: false, allowPropose: true, allowDirectEdit: false, allowPageControl: false }, H.get(GM_KEYS.bridge, {}) || {}); return B.cfg; }
   function saveBridgeCfg() { H.set(GM_KEYS.bridge, B.cfg); }
   function bridgeBase() { return B.cfg.url.replace(/\/+$/, '') + '/weld/' + B.cfg.token; }
@@ -371,7 +406,7 @@
         }
         return retry(err || !res ? 'Cannot reach the bridge. Is it running?' : (res.status === 404 ? 'The bridge rejected the URL or token.' : 'The bridge answered HTTP ' + res.status + '.'));
       }
-      B.backoff = 0; B.repaired = false; if (B.state !== 'connected') { B.state = 'connected'; B.error = ''; draw(); }
+      B.backoff = 0; B.repaired = false; if (B.state !== 'connected') { B.state = 'connected'; B.error = ''; if (eventPushQueue.length && !eventPushTimer) eventPushTimer = setTimeout(flushEventPush, 20); draw(); }
       let cmds = []; try { cmds = JSON.parse(res.text).commands || []; } catch (e) {}
       cmds.forEach(runCommand); poll(gen);
     });
@@ -405,7 +440,62 @@
     if (cmd.tool === 'weld_storage') return requirePageControl('storage', args);
     if (cmd.tool === 'weld_console') return pageApi('console', args);
     if (cmd.tool === 'weld_reload_preview') return reloadPreviewForAgent(args);
+    if (cmd.tool === 'weld_watch_events') return watchEventsForAgent(args);
+    if (cmd.tool === 'weld_generator_actions') return generatorActionsForAgent(args);
     throw new Error('Not implemented: ' + cmd.tool);
+  }
+  async function watchEventsForAgent(args) {
+    args = args || {};
+    let snap = eventBuf.read(args);
+    const waitBudget = Math.min(15000, Math.max(0, Math.floor(Number(args.wait_ms != null ? args.wait_ms : args.waitMs)) || 0));
+    if (!snap.events.length && waitBudget > 0 && !args.clear) {
+      const wantTypes = Array.isArray(args.types) && args.types.length ? new Set(args.types.map(String)) : null;
+      await new Promise(resolve => {
+        let unsub = () => {};
+        const timer = setTimeout(() => { unsub(); resolve(); }, waitBudget);
+        unsub = eventBuf.subscribe(entry => {
+          if (!wantTypes || wantTypes.has(entry.type)) {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+      snap = eventBuf.read(args);
+    }
+    snap.generator = H.slug() || '';
+    snap.tabId = B.cid;
+    return snap;
+  }
+  async function generatorActionsForAgent(args) {
+    args = args || {};
+    bridgeCfg();
+    const op = String(args.op || 'list');
+    if (!H.skybridge) throw new Error('Skybridge action host is not available in this Weld build.');
+    if (op === 'list') {
+      const actions = typeof H.skybridge.listActions === 'function' ? await H.skybridge.listActions() : [];
+      return { ok: true, generator: H.slug() || '', actions };
+    }
+    if (op === 'call') {
+      const name = String(args.action || '').trim();
+      if (!name) throw new Error('action is required when op="call".');
+      const actions = typeof H.skybridge.listActions === 'function' ? await H.skybridge.listActions() : [];
+      const found = Array.isArray(actions) ? actions.find(a => a && a.name === name) : null;
+      if (!found) throw new Error('No registered generator action named "' + name + '" on ' + (H.slug() || 'this tab') + '.');
+      if (!found.readOnly && !B.cfg.allowPageControl && !B.cfg.allowSample) {
+        throw new Error('Generator action "' + name + '" is not marked readOnly. Enable "Let agents control the webpage" or "Let agents run samples" in Weld, Dev tab, Agent bridge.');
+      }
+      return H.skybridge.callAction(name, (args.args && typeof args.args === 'object' && !Array.isArray(args.args)) ? args.args : {});
+    }
+    if (op === 'publish_bus') {
+      if (!B.cfg.allowPageControl) {
+        throw new Error('Publishing bus envelopes requires "Let agents control the webpage" enabled in Weld, Dev tab, Agent bridge.');
+      }
+      const channel = String(args.channel || '').trim();
+      if (!channel) throw new Error('channel is required when op="publish_bus".');
+      return H.skybridge.publishBus(channel, args.message);
+    }
+    throw new Error('Unsupported weld_generator_actions op: ' + op);
   }
   function pageApi(method, args) {
     if (!H.page || typeof H.page[method] !== 'function') throw new Error('Page control helper "' + method + '" is not available in this Weld build.');
@@ -578,6 +668,7 @@
     if (pendingCount() >= 20) throw new Error('Too many proposals are waiting for the user. Wait for them to review some.');
     const p = D.makeProposal({ id: 'p' + (++S.seq), pane, current, new_text: args.new_text, edits: args.edits, note: args.note, agent: args._agent });
     p.slug = H.slug(); S.proposals.unshift(p);
+    recordTabEvent('proposal_resolved', { id: p.id, status: 'pending', pane: p.pane, slug: p.slug, agent: p.agent || '' });
     H.toast((p.agent || 'An agent') + ' proposed a change to the ' + (pane === 'html' ? 'HTML' : 'lists') + ' panel. Review it in Weld, Dev tab.', 7000); draw();
     const out = { id: p.id, status: 'pending', message: 'Queued. The user must review and accept it in Weld; check weld_proposal_status for the outcome.' };
     if (args.verify || args.after_edit_verify || args.afterEditVerify) {
@@ -596,10 +687,19 @@
     const cur = p.pane === 'html' ? live.html : live.dsl;
     if (D.proposalState(p, cur) === 'stale') return notice('The editor changed after this was proposed, so it cannot be applied safely. Reject it and ask the agent again.');
     if (!window.confirm('Apply this change to the ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel?\n\nCtrl+Z undoes it, and you still press Save in Perchance.')) return;
-    if (H.applyPane(p.pane, p.after)) { p.status = 'applied'; S.view = null; notice('Applied. Review it, then Save.'); } else notice('Could not write to the editor.');
+    if (H.applyPane(p.pane, p.after)) {
+      p.status = 'applied'; S.view = null;
+      recordTabEvent('proposal_resolved', { id: p.id, status: 'applied', pane: p.pane, slug: p.slug, agent: p.agent || '' });
+      notice('Applied. Review it, then Save.');
+    } else notice('Could not write to the editor.');
     draw();
   }
-  function rejectProposal(p) { p.status = 'rejected'; if (S.view && S.view.id === p.id) S.view = null; draw(); }
+  function rejectProposal(p) {
+    p.status = 'rejected';
+    recordTabEvent('proposal_resolved', { id: p.id, status: 'rejected', pane: p.pane, slug: p.slug, agent: p.agent || '' });
+    if (S.view && S.view.id === p.id) S.view = null;
+    draw();
+  }
 
   // ------------------------------------------------------ GitHub agent hand-off
   function repoPaths() { const slug = H.slug(), r = H.gh.resolve(slug); return { slug, cfg: r.cfg, files: D.folderPaths(slug, { dslPath: r.cfg.dslPath, htmlPath: r.cfg.htmlPath }), r }; }
@@ -989,6 +1089,7 @@
   setTimeout(boot, 1200);
   window.weldDev = {
     render, boot, state: { F, B, S }, exec, tick, startBridge, stopBridge, downloadProject,
+    events: eventBuf, recordEvent: recordTabEvent,
     // test hooks
     _folder: { connectWith(handle) { F.handle = handle; F.name = handle.name || 'folder'; F.perm = 'granted'; F.supported = true; F.bootDone = true; folderCfg(); return kvSet('handle', handle); } }
   };

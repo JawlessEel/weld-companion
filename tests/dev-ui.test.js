@@ -416,6 +416,44 @@ const norm = t => t.replace(/\r\n?/g, '\n');
   flag('allowDirectEdit', false);
   flag('allowSample', false);
 
+  // Hook A + Hook C over live dev-ui + weld-bridge: weld_watch_events & weld_generator_actions
+  let skybridgeCalls = [];
+  host.skybridge = {
+    listActions: async () => [
+      { name: 'get_state', description: 'Read state', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+      { name: 'reroll_seed', description: 'Mutate seed', readOnly: false, inputSchema: { type: 'object', properties: { seed: { type: 'number' } } } }
+    ],
+    callAction: async (name, args) => { skybridgeCalls.push({ name, args }); return { ok: true, action: name, value: { echoed: args } }; },
+    publishBus: async (channel, message) => ({ ok: true, channel, message: Object.assign({ generator: 'zoo' }, message) })
+  };
+  const listedActions = data(await call('weld_generator_actions', { op: 'list' }));
+  assert.equal(listedActions.ok, true);
+  assert.equal(listedActions.actions.length, 2);
+  // readOnly action succeeds without webpage/sample flags
+  const roCall = data(await call('weld_generator_actions', { op: 'call', action: 'get_state', args: {} }));
+  assert.equal(roCall.ok, true);
+  // non-readOnly action requires allowPageControl or allowSample
+  assert.equal((await call('weld_generator_actions', { op: 'call', action: 'reroll_seed', args: { seed: 7 } })).isError, true);
+  flag('allowPageControl', true);
+  const rwCall = data(await call('weld_generator_actions', { op: 'call', action: 'reroll_seed', args: { seed: 7 } }));
+  assert.equal(rwCall.ok, true);
+  assert.deepEqual(rwCall.value.echoed, { seed: 7 });
+  const busPub = data(await call('weld_generator_actions', { op: 'publish_bus', channel: 'weld:events', message: { event: 'ready' } }));
+  assert.equal(busPub.ok, true);
+  assert.equal(busPub.message.generator, 'zoo');
+  flag('allowPageControl', false);
+  delete host.skybridge;
+
+  // Hook A: pushed tab events wake weld_watch_events over MCP without polling
+  const initialWatch = data(await call('weld_watch_events', {}));
+  const cur0 = initialWatch.latestCursor;
+  const watchPromise = call('weld_watch_events', { since_cursor: cur0, types: ['save_completed'], wait_ms: 2000 });
+  setTimeout(() => { dev.recordEvent('save_completed', { status: 'saved', ghToken: 'MUST_REDACT' }); }, 60);
+  const watched = data(await watchPromise);
+  assert.equal(watched.events.length, 1);
+  assert.equal(watched.events[0].type, 'save_completed');
+  assert.equal(watched.events[0].data.ghToken, '[REDACTED]');
+
   // disconnect and reconnect do not duplicate poll loops
   const before = bridge.clients.size;
   click('Disconnect'); assert.equal(dev.state.B.running, false);

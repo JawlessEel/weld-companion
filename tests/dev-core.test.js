@@ -275,6 +275,27 @@ assert.equal(vBroken.syntaxGuards.introducedCount, 1);
 assert.equal(vBroken.syntaxGuards.introduced[0].id, 'curly-list-ref');
 assert.equal(vBroken.consoleErrors.totalErrors, 1, 'filters out stale console errors before consoleSinceMs');
 
+// ---- Hook A: buffered lifecycle & event watch -----------------------------------------
+const evBuf = D.createEventBuffer(10);
+assert.equal(evBuf.latestCursor(), 'ev-0');
+evBuf.push('preview_rendered', { source: 'reloadPreview', ghToken: 'NEVER_LEAK_TOKEN', bridge: 'SECRET_BRIDGE' }, { generator: 'zoo', ts: 1001 });
+evBuf.push('proposal_resolved', { id: 'p1', status: 'applied' }, { generator: 'zoo', ts: 1002 });
+evBuf.push('save_completed', { status: 'saved' }, { generator: 'zoo', ts: 1003 });
+const read1 = evBuf.read({});
+assert.equal(read1.events.length, 3);
+assert.equal(read1.cursor, 'ev-3');
+assert.equal(read1.events[0].data.ghToken, '[REDACTED]', 'secret keys are always redacted in event buffer');
+assert.equal(read1.events[0].data.bridge, '[REDACTED]');
+const readFiltered = evBuf.read({ since_cursor: 'ev-1', types: ['save_completed'] });
+assert.equal(readFiltered.events.length, 1);
+assert.equal(readFiltered.events[0].type, 'save_completed');
+assert.equal(readFiltered.cursor, 'ev-3');
+for (let i = 0; i < 12; i++) evBuf.push('preview_rendered', { n: i }, { generator: 'zoo' });
+const readGap = evBuf.read({ since_cursor: 'ev-1', limit: 3 });
+assert.equal(readGap.gap, true, 'reports ring-buffer gap when cursor predates oldest buffered entry');
+assert.equal(readGap.hasMore, true);
+assert.equal(readGap.events.length, 3);
+
 // ---- bridge tool table ------------------------------------------------------------------
 const names = D.BRIDGE_TOOLS.map(t => t.name);
 assert.equal(new Set(names).size, names.length);
@@ -282,5 +303,5 @@ D.BRIDGE_TOOLS.forEach(t => {
   assert.match(t.name, /^weld_[a-z_]+$/); assert.ok(t.description.length > 20); assert.equal(t.inputSchema.type, 'object');
   if (t.run) assert.ok(box.names.includes(t.run), t.name + ' maps to a real toolbox tool');
 });
-assert.equal(D.BRIDGE_TOOLS.filter(t => !t.readOnly).map(t => t.name).join(), 'weld_propose_edit,weld_apply_edit,weld_save,weld_dom_action,weld_eval,weld_navigate,weld_storage,weld_reload_preview', 'write-capable tools are explicitly enumerated and opt-in gated');
-console.log('Dev core: refactoring, proposals, syntax guards, folder sync, agent hand-off and tool table passed');
+assert.equal(D.BRIDGE_TOOLS.filter(t => !t.readOnly).map(t => t.name).join(), 'weld_propose_edit,weld_apply_edit,weld_save,weld_dom_action,weld_eval,weld_navigate,weld_storage,weld_reload_preview,weld_generator_actions', 'write-capable tools are explicitly enumerated and opt-in gated');
+console.log('Dev core: refactoring, proposals, syntax guards, event buffer, folder sync, agent hand-off and tool table passed');

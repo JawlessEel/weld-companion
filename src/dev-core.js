@@ -728,6 +728,126 @@
     };
   }
 
+  // ---------------------------------------- buffered lifecycle & event watch
+  const EVENT_TYPES = Object.freeze([
+    'preview_rendered',
+    'compile_or_runtime_error',
+    'proposal_resolved',
+    'save_completed',
+    'repo_sync_status',
+    'skybridge_event',
+    'agent_diagnostic'
+  ]);
+  const EVENT_SECRET_KEY_RE = /token|secret|apikey|api_key|ghToken|bridge|password|credential|sb:perm/i;
+
+  function scrubEventPayload(val, depth) {
+    depth = depth || 0;
+    if (val === null || val === undefined) return val;
+    const t = typeof val;
+    if (t === 'boolean') return val;
+    if (t === 'number') return Number.isFinite(val) ? val : String(val);
+    if (t === 'string') return val.length > 2000 ? val.slice(0, 2000) + '\u2026' : val;
+    if (t === 'function' || t === 'symbol') return undefined;
+    if (depth > 4) return '[MaxDepth]';
+    if (Array.isArray(val)) return val.slice(0, 40).map(x => scrubEventPayload(x, depth + 1));
+    if (t === 'object') {
+      const out = {}, keys = Object.keys(val).slice(0, 40);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (EVENT_SECRET_KEY_RE.test(k)) out[k] = '[REDACTED]';
+        else {
+          const v = scrubEventPayload(val[k], depth + 1);
+          if (v !== undefined) out[k] = v;
+        }
+      }
+      return out;
+    }
+    return String(val).slice(0, 500);
+  }
+
+  function parseEventCursor(cur) {
+    if (cur == null || cur === '') return 0;
+    if (typeof cur === 'number' && Number.isFinite(cur)) return Math.max(0, Math.floor(cur));
+    const m = /^ev-(\d+)$/i.exec(String(cur).trim()) || /^(\d+)$/.exec(String(cur).trim());
+    return m ? Math.max(0, parseInt(m[1], 10) || 0) : 0;
+  }
+
+  function createEventBuffer(maxSize) {
+    const cap = Math.max(10, Math.min(1000, Math.floor(Number(maxSize)) || 200));
+    const buf = [];
+    const subs = new Set();
+    let counter = 0, dropped = 0;
+
+    function push(typeOrObj, data, meta) {
+      let type, payload, ts, generator, tabCursor;
+      if (typeOrObj && typeof typeOrObj === 'object' && !Array.isArray(typeOrObj)) {
+        type = String(typeOrObj.type || '').trim().slice(0, 64);
+        payload = typeOrObj.data !== undefined ? typeOrObj.data : {};
+        ts = Number(typeOrObj.ts) || Date.now();
+        generator = String(typeOrObj.generator || '').slice(0, 100);
+        tabCursor = typeof typeOrObj.tabCursor === 'string' ? typeOrObj.tabCursor.slice(0, 32) : (typeof typeOrObj.cursor === 'string' ? typeOrObj.cursor.slice(0, 32) : undefined);
+      } else {
+        type = String(typeOrObj || '').trim().slice(0, 64);
+        payload = data !== undefined ? data : {};
+        ts = Number(meta && meta.ts) || Date.now();
+        generator = String((meta && meta.generator) || '').slice(0, 100);
+      }
+      if (!type) return null;
+      const seq = ++counter;
+      const entry = {
+        seq,
+        cursor: 'ev-' + seq,
+        type,
+        ts,
+        generator,
+        data: scrubEventPayload(payload, 0)
+      };
+      if (tabCursor) entry.tabCursor = tabCursor;
+      buf.push(entry);
+      if (buf.length > cap) { buf.shift(); dropped++; }
+      subs.forEach(fn => { try { fn(entry); } catch (e) {} });
+      return entry;
+    }
+
+    function read(opts) {
+      opts = opts || {};
+      const sinceSeq = parseEventCursor(opts.since_cursor != null ? opts.since_cursor : opts.sinceCursor);
+      const wantTypes = Array.isArray(opts.types) && opts.types.length ? new Set(opts.types.map(String)) : null;
+      const limit = Math.max(1, Math.min(cap, Math.floor(Number(opts.limit)) || 50));
+      const oldestSeq = buf.length ? buf[0].seq : counter + 1;
+      const gap = sinceSeq > 0 && buf.length > 0 && sinceSeq < oldestSeq - 1;
+      const matched = buf.filter(e => e.seq > sinceSeq && (!wantTypes || wantTypes.has(e.type)));
+      const events = matched.slice(0, limit);
+      const hasMore = matched.length > limit;
+      const cursor = events.length ? events[events.length - 1].cursor : ('ev-' + Math.max(sinceSeq, counter));
+      if (opts.clear) buf.length = 0;
+      return {
+        events,
+        cursor,
+        latestCursor: 'ev-' + counter,
+        buffered: buf.length,
+        dropped,
+        gap,
+        hasMore
+      };
+    }
+
+    function subscribe(fn) {
+      if (typeof fn !== 'function') return () => {};
+      subs.add(fn);
+      return () => { subs.delete(fn); };
+    }
+
+    return {
+      push,
+      read,
+      subscribe,
+      clear() { buf.length = 0; },
+      size() { return buf.length; },
+      latestCursor() { return 'ev-' + counter; }
+    };
+  }
+
   // --------------------------------------------------- bridge tool definitions
   const paneEnum = { type: 'string', enum: ['dsl', 'html'], description: 'dsl = the lists panel, html = the HTML panel' };
   const BRIDGE_TOOLS = [
@@ -753,11 +873,14 @@
     { name: 'weld_navigate', description: 'Navigate the Perchance tab to a generator slug, toggle #edit mode, or open a Weld drawer tab. Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { slug: { type: 'string', description: 'Perchance generator slug to open (letters, digits, hyphens, underscores).' }, mode: { type: 'string', enum: ['edit', 'view'], description: 'Open in #edit mode or view mode.' }, drawer_tab: { type: 'string', description: 'Open the Weld drawer to a specific tab (e.g. dev, project, skills, studio, tools, library, backups, github, generators).' } } }, readOnly: false },
     { name: 'weld_storage', description: 'List, read, write, or remove localStorage or sessionStorage items in the preview iframe or top page (Weld secret keys are always blocked). Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'get', 'set', 'remove'] }, area: { type: 'string', enum: ['local', 'session'] }, target: { type: 'string', enum: ['preview', 'top'] }, key: { type: 'string' }, value: { type: 'string' } }, required: ['op'] }, readOnly: false },
     { name: 'weld_console', description: 'Read captured console messages (log, warn, error, uncaught) from the generator preview iframe or top page for debugging.', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['preview', 'top', 'both'] }, limit: { type: 'integer', minimum: 1, maximum: 200 }, clear: { type: 'boolean' } } }, readOnly: true },
-    { name: 'weld_reload_preview', description: 'Reload or re-run the generator preview (calls update() inside the preview iframe or reloads the frame). Requires "Let agents control the webpage" or "Let agents run samples" enabled.', inputSchema: { type: 'object', properties: { hard: { type: 'boolean', description: 'Reload the iframe src instead of calling update().' } } }, readOnly: false }
+    { name: 'weld_reload_preview', description: 'Reload or re-run the generator preview (calls update() inside the preview iframe or reloads the frame). Requires "Let agents control the webpage" or "Let agents run samples" enabled.', inputSchema: { type: 'object', properties: { hard: { type: 'boolean', description: 'Reload the iframe src instead of calling update().' } } }, readOnly: false },
+    { name: 'weld_watch_events', description: 'Read or long-poll ring-buffered lifecycle, error, proposal, save, repo-sync, Skybridge, and diagnostic events for this Perchance tab without blind polling across weld_console or weld_proposal_status.', inputSchema: { type: 'object', properties: { since_cursor: { type: 'string', description: 'Last seen event cursor (e.g. "ev-12") to receive only newer events.' }, types: { type: 'array', items: { type: 'string', enum: EVENT_TYPES.slice() }, description: 'Optional filter of event types to watch.' }, limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum events to return (default 50).' }, wait_ms: { type: 'integer', minimum: 0, maximum: 15000, description: 'Optional wait in milliseconds when no matching events are buffered yet (0 returns immediately).' }, clear: { type: 'boolean', description: 'Clear the tab event buffer after reading.' } } }, readOnly: true },
+    { name: 'weld_generator_actions', description: 'List or invoke structured Skybridge automation actions registered by the active Perchance generator (sb.registerAction / window.weldGeneratorBridge.registerAction), or publish a validated Weld bus envelope (27-weld-bus-envelope.json). Listing is read-only; invoking non-readOnly actions or publishing requires webpage/sample permissions.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'call', 'publish_bus'], description: 'Operation: list (default), call, or publish_bus.' }, action: { type: 'string', description: 'Registered generator action name (required for op="call").' }, args: { type: 'object', description: 'JSON object arguments for op="call".' }, channel: { type: 'string', description: 'Bus channel name for op="publish_bus" (e.g. "weld:actions", "weld:events", "dad:regions").' }, message: { type: 'object', description: 'Bus envelope message object for op="publish_bus" (must include generator tag on structured channels).' } } }, readOnly: false }
   ];
 
   return {
     VERSION, PRIMER, PRIMER_SHORT, INVESTIGATE_TOOLS, INVESTIGATE_PROTOCOL, BRIDGE_TOOLS, AGENTS,
+    EVENT_TYPES, scrubEventPayload, parseEventCursor, createEventBuffer,
     makeToolbox, parseToolCalls, formatToolResults, investigate,
     findUsages, rename, replaceIdentifiers, validName, compareSamples,
     applyLineEdits, makeProposal, proposalState,

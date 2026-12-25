@@ -646,7 +646,10 @@
     return RP.status();
   }
   async function repoBoot() {
-    RP.onChange(() => { try { if (typeof H.refreshTab === 'function') H.refreshTab(); } catch (e) {} });
+    RP.onChange(() => {
+      try { if (typeof H.refreshTab === 'function') H.refreshTab(); } catch (e) {}
+      try { if (H.events && typeof H.events.emit === 'function') H.events.emit('repo_sync_status', RP.status()); } catch (e) {}
+    });
     if (RP.configured()) { await RP.load(); if (RP.ready()) await repoMigrate(); }
     if (!repoTimer) repoTimer = setInterval(() => { if ((typeof document === 'undefined' || !document.hidden) && RP.configured()) RP.load().catch(() => {}); }, 60000); if (repoTimer && typeof repoTimer.unref === 'function') repoTimer.unref();   // pick up another computer's saves
     try { window.addEventListener('focus', () => { if (RP.configured()) RP.load().catch(() => {}); }); } catch (e) {}

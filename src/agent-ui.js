@@ -6,19 +6,49 @@
   if (window.top !== window) return;
   const A = window.WeldAgentCore, D = window.WeldDevCore, H = window.weldProjectHost;
   if (!A || !D || !H) return;
-  const E = H.el, AGENTS_KEY = 'agents';
+  const E = H.el, AGENTS_KEY = 'agents', HOOKS_KEY = 'agentHooks';
   const note = text => E('div', { class: 'wc-section-note', text });
   const LINE = '1px solid var(--wc-line,#555)';
   const fieldStyle = { width: '100%', boxSizing: 'border-box', border: LINE, borderRadius: '8px', padding: '9px', background: 'var(--wc-input,rgba(0,0,0,.18))', color: 'inherit', font: 'inherit' };
 
   // Module-level so the tab survives re-render (selection, transcript, a running job).
-  const S = { selectedId: null, input: '', run: null, editing: null };
+  const S = { selectedId: null, input: '', run: null, editing: null, hooksOpen: false };
   let mount = null;
 
   function storedAgents() { const v = H.get(AGENTS_KEY, []); return Array.isArray(v) ? v : []; }
   function allAgents() { return A.mergeAgents(storedAgents()); }
   function saveCustom(list) { return H.set(AGENTS_KEY, list); }
+  function hookCfg() { return A.normalizeHookConfig(H.get(HOOKS_KEY, A.DEFAULT_HOOK_CONFIG)); }
+  function saveHookCfg(cfg) { const next = A.normalizeHookConfig(cfg); H.set(HOOKS_KEY, next); return next; }
   function currentProject() { try { return (window.weldProject && window.weldProject.current && window.weldProject.current()) || null; } catch (e) { return null; } }
+  function currentHookSource() {
+    try {
+      const live = H.isEdit && H.isEdit() && typeof H.live === 'function' ? H.live() : null;
+      const proj = currentProject();
+      if (live && live.dsl != null) return { name: H.slug() || (proj && proj.name) || '', dsl: live.dsl, html: live.html, deps: (proj && proj.deps) || null };
+      return proj;
+    } catch (e) { return currentProject(); }
+  }
+
+  const hookCtrl = A.createHookController({
+    getConfig: hookCfg,
+    getSource: currentHookSource,
+    getAgents: storedAgents,
+    aiReady: () => !!(H.aiReady && H.aiReady()),
+    ask: (system, user) => H.aiAsk(system, user, { temperature: 0.2 }).promise,
+    onDiagnostic: rec => {
+      try { if (H.events && typeof H.events.emit === 'function') H.events.emit('agent_diagnostic', rec); } catch (e) {}
+      const active = activeParent();
+      if (active) render(active);
+    }
+  });
+  if (H.events && typeof H.events.subscribe === 'function') {
+    H.events.subscribe(ev => {
+      if (ev && (ev.type === 'save_completed' || ev.type === 'compile_or_runtime_error')) {
+        hookCtrl.handleEvent(ev).catch(() => {});
+      }
+    });
+  }
 
   function render(parent) {
     while (parent.firstChild) parent.removeChild(parent.firstChild);
@@ -56,7 +86,62 @@
     const selected = agents.find(a => a.id === S.selectedId) || null;
     if (S.editing) { wrap.appendChild(buildEditor(parent)); parent.appendChild(wrap); return; }
     if (selected) wrap.appendChild(buildRunner(parent, selected));
+    wrap.appendChild(buildHooksPanel(parent, agents));
     parent.appendChild(wrap);
+  }
+
+  function buildHooksPanel(parent, agents) {
+    const cfg = hookCfg();
+    const hist = hookCtrl.history();
+    const det = E('details', { id: 'wc-agent-hooks', style: { borderTop: LINE, marginTop: '16px', paddingTop: '12px' } });
+    if (S.hooksOpen || cfg.onSave || cfg.onError || hist.length) det.open = true;
+    det.addEventListener('toggle', () => { S.hooksOpen = !!det.open; });
+    det.appendChild(E('summary', { text: 'Automatic diagnostic hooks (read-only)' + (cfg.onSave || cfg.onError ? ' · active' : ''), style: { cursor: 'pointer', fontWeight: '600', fontSize: '14px' } }));
+    det.appendChild(note('Optional background checks after Save or runtime error. Read-only: never edits panels or saves automatically.'));
+
+    const onSaveCb = E('input', { type: 'checkbox', 'aria-label': 'Run diagnostic hook after Save' });
+    onSaveCb.checked = cfg.onSave;
+    onSaveCb.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { onSave: !!onSaveCb.checked })); render(parent); });
+
+    const onErrorCb = E('input', { type: 'checkbox', 'aria-label': 'Run diagnostic hook on runtime error' });
+    onErrorCb.checked = cfg.onError;
+    onErrorCb.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { onError: !!onErrorCb.checked })); render(parent); });
+
+    const row = E('div', { style: { display: 'flex', gap: '14px', flexWrap: 'wrap', marginTop: '8px' } }, [
+      E('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' } }, [onSaveCb, E('span', { text: 'Run after Save' })]),
+      E('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' } }, [onErrorCb, E('span', { text: 'Run on compile / runtime error' })])
+    ]);
+    det.appendChild(row);
+
+    const modeSel = E('select', { 'aria-label': 'Diagnostic hook mode', style: Object.assign({}, fieldStyle, { width: 'auto', maxWidth: '340px', marginTop: '8px' }) }, [
+      ['findings-diff', 'Findings & syntax diff (0 tokens, instant)'],
+      ['agent', 'Read-only agent (' + cfg.agentId + ', 60s cooldown)']
+    ].map(o => { const op = E('option', { value: o[0], text: o[1] }); if (o[0] === cfg.mode) op.selected = true; return op; }));
+    modeSel.value = cfg.mode;
+    modeSel.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { mode: modeSel.value })); render(parent); });
+
+    const agentSel = E('select', { 'aria-label': 'Diagnostic hook agent', style: Object.assign({}, fieldStyle, { width: 'auto', maxWidth: '220px', marginTop: '8px' }) },
+      agents.map(a => { const op = E('option', { value: a.id, text: a.glyph + ' ' + a.name }); if (a.id === cfg.agentId) op.selected = true; return op; }));
+    agentSel.value = cfg.agentId;
+    agentSel.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { agentId: agentSel.value })); render(parent); });
+
+    det.appendChild(E('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } }, [modeSel, cfg.mode === 'agent' ? agentSel : null]));
+
+    if (hist.length) {
+      const list = E('div', { style: { marginTop: '10px' } });
+      hist.slice(0, 5).forEach(rec => {
+        const card = E('div', { style: { border: LINE, borderRadius: '7px', padding: '8px', marginTop: '6px', fontSize: '12px' } }, [
+          E('div', { style: { fontWeight: '600', color: rec.ok ? '#3fb950' : '#ff9e92' }, text: '[' + rec.trigger + '] ' + rec.summary }),
+          rec.agentReply ? E('div', { style: { whiteSpace: 'pre-wrap', marginTop: '4px', opacity: '.9' }, text: rec.agentReply }) : null,
+          rec.agentSkippedReason ? E('div', { style: { marginTop: '4px', opacity: '.7' }, text: 'Agent note: ' + rec.agentSkippedReason + ' (used findings diff)' }) : null
+        ]);
+        list.appendChild(card);
+      });
+      det.appendChild(list);
+    } else {
+      det.appendChild(note('No automatic diagnostic runs recorded in this tab yet.'));
+    }
+    return det;
   }
 
   function buildRunner(parent, agent) {
@@ -228,5 +313,5 @@
     return box;
   }
 
-  window.weldAgents = { render };
+  window.weldAgents = { render, hooks: { controller: hookCtrl, getConfig: hookCfg, setConfig: saveHookCfg } };
 })();

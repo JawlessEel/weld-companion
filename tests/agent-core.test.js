@@ -76,5 +76,45 @@ assert.ok(custom && custom.builtin === false, 'custom appended, not builtin');
   await assert.rejects(A.runAgent(agent, { toolbox }), /No AI model/);
   await assert.rejects(A.runAgent(agent, { ask }), /No generator is loaded/);
 
+  // ---- Hook D: read-only automatic diagnostic hook controller ----
+  let hookNow = 100000;
+  let hookCfg = { onSave: true, onError: true, mode: 'findings-diff', agentId: 'bug-hunt', cooldownMs: 60000, maxAutoRounds: 2 };
+  let curSrc = { name: 'zoo', dsl: '$meta\n  title = Zoo\noutput\n  [animal]\nanimal\n  fox\n', html: '<p>[output]</p>' };
+  const emittedDiags = [];
+  let hookAskCalls = 0;
+  const ctrl = A.createHookController({
+    getConfig: () => hookCfg,
+    getSource: () => curSrc,
+    aiReady: () => true,
+    ask: () => { hookAskCalls++; return Promise.resolve('Bug hunt diagnostic: undefined list reference in output.'); },
+    onDiagnostic: rec => emittedDiags.push(rec),
+    now: () => hookNow
+  });
+
+  // 1. Zero-token findings-diff on save
+  const d1 = await ctrl.handleEvent({ type: 'save_completed', ts: hookNow });
+  assert.equal(d1.ok, true);
+  assert.equal(d1.modeUsed, 'findings-diff');
+  assert.equal(hookAskCalls, 0);
+  assert.equal(emittedDiags.length, 1);
+
+  // 2. Introduce broken Perchance syntax & run in agent mode with 60s cooldown enforcement
+  hookNow += 10000;
+  hookCfg = Object.assign({}, hookCfg, { mode: 'agent' });
+  curSrc = { name: 'zoo', dsl: '$meta\n  title = Zoo\noutput\n  {animal}\nanimal\n  fox\n', html: '<p>[output]</p>' };
+  const d2 = await ctrl.handleEvent({ type: 'compile_or_runtime_error', ts: hookNow, data: { target: 'preview', level: 'error', text: 'SyntaxError: bad curly ref' } });
+  assert.equal(d2.ok, false);
+  assert.equal(d2.modeUsed, 'agent');
+  assert.equal(hookAskCalls, 1);
+  assert.match(d2.agentReply, /Bug hunt diagnostic/);
+
+  // 3. Within 60s cooldown, falls back cleanly to zero-token findings-diff without calling ask()
+  hookNow += 15000;
+  curSrc = { name: 'zoo', dsl: '$meta\n  title = Zoo\noutput\n  [missingList]\nanimal\n  fox\n', html: '<p>[output]</p>' };
+  const d3 = await ctrl.handleEvent({ type: 'save_completed', ts: hookNow });
+  assert.equal(d3.modeUsed, 'findings-diff');
+  assert.equal(d3.agentSkippedReason, 'cooldown');
+  assert.equal(hookAskCalls, 1, 'cooldown prevented extra LLM call');
+
   console.log('Agents core tests passed');
 })().catch(e => { console.error(e); process.exit(1); });

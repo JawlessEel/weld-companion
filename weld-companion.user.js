@@ -1967,11 +1967,15 @@
       );
       if (captcha) {
         toast("Save needs a captcha \u2014 complete it on the page to finish");
+        if (typeof wcEmitEvent === "function")
+          wcEmitEvent("save_completed", { status: "captcha-needed", ms: Date.now() - t0 });
         return;
       }
       var st = window.perchanceSaveState;
       if (st === "saved") {
         toast("Saved");
+        if (typeof wcEmitEvent === "function")
+          wcEmitEvent("save_completed", { status: "saved", ms: Date.now() - t0 });
         return;
       }
       if (Date.now() - t0 < 3000) {
@@ -1983,6 +1987,8 @@
           ? "Save: " + st
           : "Sent Ctrl/Cmd+S \u2014 watch Perchance\u2019s save indicator",
       );
+      if (typeof wcEmitEvent === "function")
+        wcEmitEvent("save_completed", { status: st || "dispatched", ms: Date.now() - t0 });
     })();
   }
   // Perchance's in-editor bug-finder keeps mark decorations tied to the current
@@ -9894,12 +9900,13 @@
     "search",
     "model",
     "bus",
+    "actions",
     "download",
     "clipboard",
     "notify",
     "tokens",
   ]; // what this companion offers
-  var SB_FEATURES = ["ping", "describe", "codes", "bus", "stream", "extras"]; // protocol extras a client can feature-detect (Rook v2 parity; additive, no proto bump)
+  var SB_FEATURES = ["ping", "describe", "codes", "bus", "stream", "extras", "actions"]; // protocol extras a client can feature-detect (Rook v2 parity; additive, no proto bump)
   var SB_AGENT = "weld-companion"; // identity reported in here/describe so a plugin knows which anchor answered
   var SB_VERSION = "1.2.0"; // anchor protocol-impl version (distinct from the userscript @version)
 
@@ -11882,6 +11889,11 @@
       return;
     }
 
+    if (d.type === "action_reply") {
+      sbResolveActionReply(source, d);
+      return;
+    }
+
     if (d.type === "request") {
       var cap = String(d.cap || "");
       var nonce = d.nonce;
@@ -11909,6 +11921,17 @@
           protoMax: SB_PROTO_MAX,
           features: SB_FEATURES.slice(),
           capabilities: SB_CAPS.slice(),
+        });
+        return;
+      }
+      if (cap === "actions") {
+        var actGen = genName() || "unknown";
+        if (sbPermFor(actGen, "actions") === false) {
+          sbReply(source, ev.origin, nonce, { ok: false, code: "denied", reason: "denied by the user" });
+          return;
+        }
+        sbServiceActions(actGen, d.payload || {}, source, ev.origin).then(function (result) {
+          sbReply(source, ev.origin, nonce, result || { ok: false, code: "error", reason: "service error" });
         });
         return;
       }
@@ -11970,6 +11993,188 @@
       });
       return;
     }
+  }
+
+  // ---- Skybridge generator action registry & WebMCP top-frame bridge ----
+  var sbActionsByGen = {};
+  var sbActionPending = {};
+  var sbActionSeq = 0;
+  var sbActionLimit = null;
+  var sbWebMcpRegistered = {};
+
+  function sbEnsureActionLimit() {
+    var X = window.WeldBridgeExtras;
+    if (!sbActionLimit && X && typeof X.rateLimiter === "function") {
+      sbActionLimit = {
+        register: X.rateLimiter(40, 10000),
+        emit: X.rateLimiter(30, 10000),
+        call: X.rateLimiter(30, 10000),
+      };
+    }
+    return sbActionLimit;
+  }
+
+  function sbExposeActionToWebMcp(gen, spec) {
+    var toolName = "gen_" + spec.name;
+    var desc = "[" + gen + "] " + (spec.description || ("Invoke generator action " + spec.name));
+    var schema = spec.inputSchema || { type: "object", properties: {} };
+    var execFn = function (args) {
+      return sbCallGeneratorAction(spec.name, (args && typeof args === "object") ? args : {});
+    };
+    try {
+      var w = SB_WIN || window;
+      if (w.AI && typeof w.AI.registerTool === "function") {
+        w.AI.registerTool({ name: toolName, description: desc, inputSchema: schema, execute: execFn });
+      } else if (!sbWebMcpRegistered[toolName]) {
+        var doc = w.document || document;
+        if (w.isSecureContext && doc && doc.modelContext && typeof doc.modelContext.registerTool === "function") {
+          doc.modelContext.registerTool({ name: toolName, description: desc, inputSchema: schema, execute: execFn });
+          sbWebMcpRegistered[toolName] = true;
+        }
+      }
+    } catch (e) {}
+  }
+
+  function sbServiceActions(gen, payload, source, origin) {
+    return new Promise(function (resolve) {
+      var X = window.WeldBridgeExtras;
+      if (!X || typeof X.checkActionSpec !== "function") {
+        return resolve({ ok: false, code: "unsupported", reason: "extras-unavailable" });
+      }
+      var lim = sbEnsureActionLimit();
+      var op = String((payload && payload.op) || "");
+      if (op === "register") {
+        if (lim && !lim.register.allow(gen + ":register")) {
+          return resolve({ ok: false, code: "rate-limited", reason: "rate-limited" });
+        }
+        var checked = X.checkActionSpec(payload && payload.action);
+        if (!checked.ok) return resolve({ ok: false, code: checked.reason, reason: checked.reason });
+        var map = sbActionsByGen[gen] || (sbActionsByGen[gen] = {});
+        if (!map[checked.action.name] && Object.keys(map).length >= (X.LIMITS.actionMaxPerGen || 32)) {
+          return resolve({ ok: false, code: "too-many-actions", reason: "too-many-actions" });
+        }
+        map[checked.action.name] = {
+          spec: checked.action,
+          source: source,
+          origin: origin,
+          registeredAt: Date.now(),
+        };
+        sbExposeActionToWebMcp(gen, checked.action);
+        return resolve({ ok: true, registered: checked.action.name });
+      }
+      if (op === "unregister") {
+        var name = String((payload && payload.name) || "").trim();
+        if (sbActionsByGen[gen] && sbActionsByGen[gen][name]) delete sbActionsByGen[gen][name];
+        return resolve({ ok: true, unregistered: name });
+      }
+      if (op === "emit") {
+        if (lim && !lim.emit.allow(gen + ":emit")) {
+          return resolve({ ok: false, code: "rate-limited", reason: "rate-limited" });
+        }
+        var evCheck = X.checkEmitEvent(payload);
+        if (!evCheck.ok) return resolve({ ok: false, code: evCheck.reason, reason: evCheck.reason });
+        var evData = { generator: gen, event: evCheck.event, data: evCheck.data };
+        if (typeof wcEmitEvent === "function") wcEmitEvent("skybridge_event", evData);
+        try {
+          var w = SB_WIN || window;
+          if (w.AI && typeof w.AI.emit === "function") w.AI.emit(evCheck.event, evData);
+        } catch (e) {}
+        return resolve({ ok: true, emitted: evCheck.event });
+      }
+      if (op === "list") {
+        return sbListGeneratorActions().then(function (list) {
+          resolve({ ok: true, actions: list });
+        });
+      }
+      resolve({ ok: false, code: "bad-op", reason: "bad-op" });
+    });
+  }
+
+  function sbResolveActionReply(source, d) {
+    var callId = String((d && d.callId) || "");
+    var entry = sbActionPending[callId];
+    if (!entry) return;
+    if (entry.source && source && entry.source !== source) return;
+    delete sbActionPending[callId];
+    clearTimeout(entry.timer);
+    var X = window.WeldBridgeExtras;
+    if (d.ok) {
+      var val = X && typeof X.scrubBridgePayload === "function" ? X.scrubBridgePayload(d.value, 0) : d.value;
+      entry.resolve({ ok: true, action: entry.action, value: val });
+    } else {
+      entry.resolve({ ok: false, action: entry.action, error: String(d.error || "action-failed").slice(0, 1000) });
+    }
+  }
+
+  function sbListGeneratorActions() {
+    var gen = genName() || "unknown";
+    var map = sbActionsByGen[gen] || {};
+    var names = Object.keys(map);
+    var out = [];
+    for (var i = 0; i < names.length; i++) {
+      var item = map[names[i]];
+      if (item && item.spec) out.push(Object.assign({}, item.spec));
+    }
+    return Promise.resolve(out);
+  }
+
+  function sbCallGeneratorAction(actionName, args) {
+    var X = window.WeldBridgeExtras;
+    var gen = genName() || "unknown";
+    if (!X || typeof X.checkActionCall !== "function") {
+      return Promise.reject(new Error("WeldBridgeExtras action validator unavailable."));
+    }
+    var checked = X.checkActionCall({ action: actionName, args: args || {} });
+    if (!checked.ok) return Promise.reject(new Error("Invalid action call: " + checked.reason));
+    var lim = sbEnsureActionLimit();
+    if (lim && !lim.call.allow(gen + ":call")) {
+      return Promise.reject(new Error("Action rate limit exceeded for generator " + gen));
+    }
+    var map = sbActionsByGen[gen] || {};
+    var entry = map[checked.action];
+    if (!entry || !entry.source || typeof entry.source.postMessage !== "function") {
+      return Promise.reject(new Error('Generator action "' + checked.action + '" is not registered on ' + gen + '.'));
+    }
+    return new Promise(function (resolve, reject) {
+      var callId = "act_" + (++sbActionSeq) + "_" + Date.now().toString(36);
+      var timer = setTimeout(function () {
+        delete sbActionPending[callId];
+        reject(new Error('Generator action "' + checked.action + '" timed out.'));
+      }, 15000);
+      sbActionPending[callId] = { resolve: resolve, timer: timer, source: entry.source, action: checked.action };
+      var target = entry.origin && entry.origin !== "null" ? entry.origin : "*";
+      try {
+        entry.source.postMessage({ channel: SB, type: "action_call", callId: callId, action: checked.action, args: checked.args }, target);
+      } catch (e) {
+        clearTimeout(timer);
+        delete sbActionPending[callId];
+        reject(e);
+      }
+    });
+  }
+
+  function sbPublishBusFromHost(channel, message) {
+    var gen = genName() || "unknown";
+    var ch = String(channel || "").trim();
+    if (!ch) return Promise.reject(new Error("channel is required"));
+    var BCv = window.WeldBackupCore;
+    var msgObj = (message && typeof message === "object" && !Array.isArray(message))
+      ? Object.assign({ generator: gen }, message)
+      : message;
+    if (BCv && typeof BCv.validateEnvelope === "function") {
+      var v = BCv.validateEnvelope(ch, msgObj);
+      if (!v.ok) return Promise.reject(new Error("Malformed bus envelope (" + ch + "): " + v.reason));
+    }
+    sbBusDeliverLocal(ch, msgObj);
+    var bc = sbBusChannel();
+    if (bc) {
+      try { bc.postMessage({ channel: ch, message: msgObj }); } catch (e) {}
+    }
+    sbMaybeAgent(ch, msgObj);
+    if (typeof wcEmitEvent === "function") {
+      wcEmitEvent("skybridge_event", { generator: gen, event: "bus:" + ch, data: msgObj });
+    }
+    return Promise.resolve({ ok: true, channel: ch, message: msgObj });
   }
 
   function mountSkybridgeAnchor() {
@@ -12147,6 +12352,46 @@
   }
   // ---- Full AI webpage control helpers (used by Dev Agent Bridge & in-iframe agent) ----
   var WC_CONSOLE_BUF = [];
+  var WC_EVENT_SUBS = [];
+  var wcErrorEventTimestamps = [];
+  function wcAllowErrorEvent() {
+    var now = Date.now();
+    wcErrorEventTimestamps = wcErrorEventTimestamps.filter(function (t) { return now - t < 5000; });
+    if (wcErrorEventTimestamps.length >= 15) return false;
+    wcErrorEventTimestamps.push(now);
+    return true;
+  }
+  function wcEmitEvent(type, data) {
+    if (!type) return;
+    var ev = { type: String(type), data: data === undefined ? {} : data, ts: Date.now(), generator: genName() || "" };
+    for (var i = 0; i < WC_EVENT_SUBS.length; i++) {
+      try { WC_EVENT_SUBS[i](ev); } catch (e) {}
+    }
+  }
+  function wcSubscribeEvent(fn) {
+    if (typeof fn !== "function") return function () {};
+    WC_EVENT_SUBS.push(fn);
+    return function () {
+      var ix = WC_EVENT_SUBS.indexOf(fn);
+      if (ix !== -1) WC_EVENT_SUBS.splice(ix, 1);
+    };
+  }
+  try {
+    window.addEventListener("message", function (ev) {
+      var d = ev && ev.data;
+      if (!d || typeof d !== "object" || d.__weldChildEvent !== true) return;
+      if (!sbOriginOk(ev.origin)) return;
+      if (d.type === "compile_or_runtime_error") {
+        if (!wcAllowErrorEvent()) return;
+        var payload = d.data && typeof d.data === "object" ? d.data : {};
+        wcEmitEvent("compile_or_runtime_error", {
+          target: "preview",
+          level: String(payload.level || "error").slice(0, 24),
+          text: String(payload.text || "").slice(0, 1500),
+        });
+      }
+    }, false);
+  } catch (e) {}
   (function hookWcConsole() {
     try {
       var push = function (level, args) {
@@ -12160,6 +12405,9 @@
           .slice(0, 1500);
         WC_CONSOLE_BUF.push({ t: Date.now(), level: level, text: text });
         if (WC_CONSOLE_BUF.length > 200) WC_CONSOLE_BUF.shift();
+        if ((level === "error" || level === "uncaught") && wcAllowErrorEvent()) {
+          wcEmitEvent("compile_or_runtime_error", { target: "top", level: level, text: text });
+        }
       };
       ["log", "warn", "error"].forEach(function (lvl) {
         var orig = console[lvl];
@@ -12456,9 +12704,13 @@
       var f = document.querySelector("#outputIframeEl");
       if (!f) return Promise.reject(new Error("The generator preview iframe (#outputIframeEl) was not found."));
       f.src = f.src;
+      wcEmitEvent("preview_rendered", { source: "hard-reload", reloaded: "iframe" });
       return Promise.resolve({ ok: true, reloaded: "iframe" });
     }
-    return wcAskPreview("reloadPreview", {}, 12000);
+    return wcAskPreview("reloadPreview", {}, 12000).then(function (res) {
+      wcEmitEvent("preview_rendered", { source: "reloadPreview", reloaded: (res && res.reloaded) || "update" });
+      return res;
+    });
   }
 
   window.weldProjectHost = {
@@ -12908,6 +13160,15 @@
       console: wcPageConsole,
       reloadPreview: wcPageReloadPreview,
     },
+    events: {
+      emit: wcEmitEvent,
+      subscribe: wcSubscribeEvent,
+    },
+    skybridge: {
+      listActions: sbListGeneratorActions,
+      callAction: sbCallGeneratorAction,
+      publishBus: sbPublishBusFromHost,
+    },
   };
 
   function init() {
@@ -12953,7 +13214,7 @@
         var out = outputNode(); if (!out) return;
         outObserved = true;
         snapshotOutput();
-        new MutationObserver(debounce(function () { snapshotOutput(); if (WC_TAB) renderResultTools(); }, 250)).observe(out, { childList: true, subtree: true, characterData: true });
+        new MutationObserver(debounce(function () { snapshotOutput(); wcEmitEvent("preview_rendered", { source: "dom-observer" }); if (WC_TAB) renderResultTools(); }, 250)).observe(out, { childList: true, subtree: true, characterData: true });
       }
       ensureOutputObserver();
       var enhance = debounce(function () { enhanceInputs(); applyHelperInstruction(); hookHelperSubmit(); enhanceNativeAIReplies(); }, 400);
@@ -13881,6 +14142,7 @@
 
     // Self-contained iframe page-control helpers (top-frame IIFE returns early in subframes)
     var FRAME_CONSOLE_BUF = [];
+    var frameErrorReportTimes = [];
     (function hookFrameConsole() {
       try {
         var push = function (level, args) {
@@ -13894,6 +14156,18 @@
             .slice(0, 1500);
           FRAME_CONSOLE_BUF.push({ t: Date.now(), level: level, text: text });
           if (FRAME_CONSOLE_BUF.length > 200) FRAME_CONSOLE_BUF.shift();
+          if (level === "error" || level === "uncaught") {
+            try {
+              if (window.top && window.top !== window.self) {
+                var now = Date.now();
+                frameErrorReportTimes = frameErrorReportTimes.filter(function (t) { return now - t < 5000; });
+                if (frameErrorReportTimes.length < 10) {
+                  frameErrorReportTimes.push(now);
+                  window.top.postMessage({ __weldChildEvent: true, type: "compile_or_runtime_error", data: { target: "preview", level: level, text: text } }, "*");
+                }
+              }
+            } catch (e) {}
+          }
         };
         ["log", "warn", "error"].forEach(function (lvl) {
           var orig = console[lvl];
@@ -29607,6 +29881,126 @@
     };
   }
 
+  // ---------------------------------------- buffered lifecycle & event watch
+  const EVENT_TYPES = Object.freeze([
+    'preview_rendered',
+    'compile_or_runtime_error',
+    'proposal_resolved',
+    'save_completed',
+    'repo_sync_status',
+    'skybridge_event',
+    'agent_diagnostic'
+  ]);
+  const EVENT_SECRET_KEY_RE = /token|secret|apikey|api_key|ghToken|bridge|password|credential|sb:perm/i;
+
+  function scrubEventPayload(val, depth) {
+    depth = depth || 0;
+    if (val === null || val === undefined) return val;
+    const t = typeof val;
+    if (t === 'boolean') return val;
+    if (t === 'number') return Number.isFinite(val) ? val : String(val);
+    if (t === 'string') return val.length > 2000 ? val.slice(0, 2000) + '\u2026' : val;
+    if (t === 'function' || t === 'symbol') return undefined;
+    if (depth > 4) return '[MaxDepth]';
+    if (Array.isArray(val)) return val.slice(0, 40).map(x => scrubEventPayload(x, depth + 1));
+    if (t === 'object') {
+      const out = {}, keys = Object.keys(val).slice(0, 40);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (EVENT_SECRET_KEY_RE.test(k)) out[k] = '[REDACTED]';
+        else {
+          const v = scrubEventPayload(val[k], depth + 1);
+          if (v !== undefined) out[k] = v;
+        }
+      }
+      return out;
+    }
+    return String(val).slice(0, 500);
+  }
+
+  function parseEventCursor(cur) {
+    if (cur == null || cur === '') return 0;
+    if (typeof cur === 'number' && Number.isFinite(cur)) return Math.max(0, Math.floor(cur));
+    const m = /^ev-(\d+)$/i.exec(String(cur).trim()) || /^(\d+)$/.exec(String(cur).trim());
+    return m ? Math.max(0, parseInt(m[1], 10) || 0) : 0;
+  }
+
+  function createEventBuffer(maxSize) {
+    const cap = Math.max(10, Math.min(1000, Math.floor(Number(maxSize)) || 200));
+    const buf = [];
+    const subs = new Set();
+    let counter = 0, dropped = 0;
+
+    function push(typeOrObj, data, meta) {
+      let type, payload, ts, generator, tabCursor;
+      if (typeOrObj && typeof typeOrObj === 'object' && !Array.isArray(typeOrObj)) {
+        type = String(typeOrObj.type || '').trim().slice(0, 64);
+        payload = typeOrObj.data !== undefined ? typeOrObj.data : {};
+        ts = Number(typeOrObj.ts) || Date.now();
+        generator = String(typeOrObj.generator || '').slice(0, 100);
+        tabCursor = typeof typeOrObj.tabCursor === 'string' ? typeOrObj.tabCursor.slice(0, 32) : (typeof typeOrObj.cursor === 'string' ? typeOrObj.cursor.slice(0, 32) : undefined);
+      } else {
+        type = String(typeOrObj || '').trim().slice(0, 64);
+        payload = data !== undefined ? data : {};
+        ts = Number(meta && meta.ts) || Date.now();
+        generator = String((meta && meta.generator) || '').slice(0, 100);
+      }
+      if (!type) return null;
+      const seq = ++counter;
+      const entry = {
+        seq,
+        cursor: 'ev-' + seq,
+        type,
+        ts,
+        generator,
+        data: scrubEventPayload(payload, 0)
+      };
+      if (tabCursor) entry.tabCursor = tabCursor;
+      buf.push(entry);
+      if (buf.length > cap) { buf.shift(); dropped++; }
+      subs.forEach(fn => { try { fn(entry); } catch (e) {} });
+      return entry;
+    }
+
+    function read(opts) {
+      opts = opts || {};
+      const sinceSeq = parseEventCursor(opts.since_cursor != null ? opts.since_cursor : opts.sinceCursor);
+      const wantTypes = Array.isArray(opts.types) && opts.types.length ? new Set(opts.types.map(String)) : null;
+      const limit = Math.max(1, Math.min(cap, Math.floor(Number(opts.limit)) || 50));
+      const oldestSeq = buf.length ? buf[0].seq : counter + 1;
+      const gap = sinceSeq > 0 && buf.length > 0 && sinceSeq < oldestSeq - 1;
+      const matched = buf.filter(e => e.seq > sinceSeq && (!wantTypes || wantTypes.has(e.type)));
+      const events = matched.slice(0, limit);
+      const hasMore = matched.length > limit;
+      const cursor = events.length ? events[events.length - 1].cursor : ('ev-' + Math.max(sinceSeq, counter));
+      if (opts.clear) buf.length = 0;
+      return {
+        events,
+        cursor,
+        latestCursor: 'ev-' + counter,
+        buffered: buf.length,
+        dropped,
+        gap,
+        hasMore
+      };
+    }
+
+    function subscribe(fn) {
+      if (typeof fn !== 'function') return () => {};
+      subs.add(fn);
+      return () => { subs.delete(fn); };
+    }
+
+    return {
+      push,
+      read,
+      subscribe,
+      clear() { buf.length = 0; },
+      size() { return buf.length; },
+      latestCursor() { return 'ev-' + counter; }
+    };
+  }
+
   // --------------------------------------------------- bridge tool definitions
   const paneEnum = { type: 'string', enum: ['dsl', 'html'], description: 'dsl = the lists panel, html = the HTML panel' };
   const BRIDGE_TOOLS = [
@@ -29632,11 +30026,14 @@
     { name: 'weld_navigate', description: 'Navigate the Perchance tab to a generator slug, toggle #edit mode, or open a Weld drawer tab. Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { slug: { type: 'string', description: 'Perchance generator slug to open (letters, digits, hyphens, underscores).' }, mode: { type: 'string', enum: ['edit', 'view'], description: 'Open in #edit mode or view mode.' }, drawer_tab: { type: 'string', description: 'Open the Weld drawer to a specific tab (e.g. dev, project, skills, studio, tools, library, backups, github, generators).' } } }, readOnly: false },
     { name: 'weld_storage', description: 'List, read, write, or remove localStorage or sessionStorage items in the preview iframe or top page (Weld secret keys are always blocked). Requires "Let agents control the webpage" enabled in Weld Dev -> Agent bridge.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'get', 'set', 'remove'] }, area: { type: 'string', enum: ['local', 'session'] }, target: { type: 'string', enum: ['preview', 'top'] }, key: { type: 'string' }, value: { type: 'string' } }, required: ['op'] }, readOnly: false },
     { name: 'weld_console', description: 'Read captured console messages (log, warn, error, uncaught) from the generator preview iframe or top page for debugging.', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['preview', 'top', 'both'] }, limit: { type: 'integer', minimum: 1, maximum: 200 }, clear: { type: 'boolean' } } }, readOnly: true },
-    { name: 'weld_reload_preview', description: 'Reload or re-run the generator preview (calls update() inside the preview iframe or reloads the frame). Requires "Let agents control the webpage" or "Let agents run samples" enabled.', inputSchema: { type: 'object', properties: { hard: { type: 'boolean', description: 'Reload the iframe src instead of calling update().' } } }, readOnly: false }
+    { name: 'weld_reload_preview', description: 'Reload or re-run the generator preview (calls update() inside the preview iframe or reloads the frame). Requires "Let agents control the webpage" or "Let agents run samples" enabled.', inputSchema: { type: 'object', properties: { hard: { type: 'boolean', description: 'Reload the iframe src instead of calling update().' } } }, readOnly: false },
+    { name: 'weld_watch_events', description: 'Read or long-poll ring-buffered lifecycle, error, proposal, save, repo-sync, Skybridge, and diagnostic events for this Perchance tab without blind polling across weld_console or weld_proposal_status.', inputSchema: { type: 'object', properties: { since_cursor: { type: 'string', description: 'Last seen event cursor (e.g. "ev-12") to receive only newer events.' }, types: { type: 'array', items: { type: 'string', enum: EVENT_TYPES.slice() }, description: 'Optional filter of event types to watch.' }, limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum events to return (default 50).' }, wait_ms: { type: 'integer', minimum: 0, maximum: 15000, description: 'Optional wait in milliseconds when no matching events are buffered yet (0 returns immediately).' }, clear: { type: 'boolean', description: 'Clear the tab event buffer after reading.' } } }, readOnly: true },
+    { name: 'weld_generator_actions', description: 'List or invoke structured Skybridge automation actions registered by the active Perchance generator (sb.registerAction / window.weldGeneratorBridge.registerAction), or publish a validated Weld bus envelope (27-weld-bus-envelope.json). Listing is read-only; invoking non-readOnly actions or publishing requires webpage/sample permissions.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'call', 'publish_bus'], description: 'Operation: list (default), call, or publish_bus.' }, action: { type: 'string', description: 'Registered generator action name (required for op="call").' }, args: { type: 'object', description: 'JSON object arguments for op="call".' }, channel: { type: 'string', description: 'Bus channel name for op="publish_bus" (e.g. "weld:actions", "weld:events", "dad:regions").' }, message: { type: 'object', description: 'Bus envelope message object for op="publish_bus" (must include generator tag on structured channels).' } } }, readOnly: false }
   ];
 
   return {
     VERSION, PRIMER, PRIMER_SHORT, INVESTIGATE_TOOLS, INVESTIGATE_PROTOCOL, BRIDGE_TOOLS, AGENTS,
+    EVENT_TYPES, scrubEventPayload, parseEventCursor, createEventBuffer,
     makeToolbox, parseToolCalls, formatToolResults, investigate,
     findUsages, rename, replaceIdentifiers, validName, compareSamples,
     applyLineEdits, makeProposal, proposalState,
@@ -29957,6 +30354,41 @@
   }
 
   // ------------------------------------------------------------ agent bridge
+  const eventBuf = D.createEventBuffer(200);
+  const eventPushQueue = [];
+  let eventPushTimer = null;
+  function flushEventPush() {
+    eventPushTimer = null;
+    if (!B.running || B.state !== 'connected' || !eventPushQueue.length) return;
+    const batch = eventPushQueue.splice(0, 50);
+    const live = H.isEdit() && H.live();
+    try {
+      H.request({
+        method: 'POST',
+        url: bridgeBase() + '/events',
+        data: JSON.stringify({ cid: B.cid, slug: H.slug() || '', mode: live ? 'edit' : 'view', version: H.version || '', events: batch }),
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 8000
+      }, () => {});
+    } catch (e) {}
+    if (eventPushQueue.length && !eventPushTimer) eventPushTimer = setTimeout(flushEventPush, 60);
+  }
+  function queueBridgeEventPush(entry) {
+    if (!entry) return;
+    eventPushQueue.push(entry);
+    if (eventPushQueue.length > 100) eventPushQueue.shift();
+    if (B.running && B.state === 'connected' && !eventPushTimer) eventPushTimer = setTimeout(flushEventPush, 35);
+  }
+  function recordTabEvent(type, data, meta) {
+    const entry = eventBuf.push(type, data, Object.assign({ generator: H.slug() || '' }, meta || {}));
+    if (entry) queueBridgeEventPush(entry);
+    return entry;
+  }
+  if (H.events && typeof H.events.subscribe === 'function') {
+    H.events.subscribe(ev => {
+      if (ev && ev.type) recordTabEvent(ev.type, ev.data, { ts: ev.ts, generator: ev.generator || H.slug() || '' });
+    });
+  }
   function bridgeCfg() { B.cfg = Object.assign({ url: 'http://127.0.0.1:8765', token: '', auto: false, allowSample: false, allowPropose: true, allowDirectEdit: false, allowPageControl: false }, H.get(GM_KEYS.bridge, {}) || {}); return B.cfg; }
   function saveBridgeCfg() { H.set(GM_KEYS.bridge, B.cfg); }
   function bridgeBase() { return B.cfg.url.replace(/\/+$/, '') + '/weld/' + B.cfg.token; }
@@ -30019,7 +30451,7 @@
         }
         return retry(err || !res ? 'Cannot reach the bridge. Is it running?' : (res.status === 404 ? 'The bridge rejected the URL or token.' : 'The bridge answered HTTP ' + res.status + '.'));
       }
-      B.backoff = 0; B.repaired = false; if (B.state !== 'connected') { B.state = 'connected'; B.error = ''; draw(); }
+      B.backoff = 0; B.repaired = false; if (B.state !== 'connected') { B.state = 'connected'; B.error = ''; if (eventPushQueue.length && !eventPushTimer) eventPushTimer = setTimeout(flushEventPush, 20); draw(); }
       let cmds = []; try { cmds = JSON.parse(res.text).commands || []; } catch (e) {}
       cmds.forEach(runCommand); poll(gen);
     });
@@ -30053,7 +30485,62 @@
     if (cmd.tool === 'weld_storage') return requirePageControl('storage', args);
     if (cmd.tool === 'weld_console') return pageApi('console', args);
     if (cmd.tool === 'weld_reload_preview') return reloadPreviewForAgent(args);
+    if (cmd.tool === 'weld_watch_events') return watchEventsForAgent(args);
+    if (cmd.tool === 'weld_generator_actions') return generatorActionsForAgent(args);
     throw new Error('Not implemented: ' + cmd.tool);
+  }
+  async function watchEventsForAgent(args) {
+    args = args || {};
+    let snap = eventBuf.read(args);
+    const waitBudget = Math.min(15000, Math.max(0, Math.floor(Number(args.wait_ms != null ? args.wait_ms : args.waitMs)) || 0));
+    if (!snap.events.length && waitBudget > 0 && !args.clear) {
+      const wantTypes = Array.isArray(args.types) && args.types.length ? new Set(args.types.map(String)) : null;
+      await new Promise(resolve => {
+        let unsub = () => {};
+        const timer = setTimeout(() => { unsub(); resolve(); }, waitBudget);
+        unsub = eventBuf.subscribe(entry => {
+          if (!wantTypes || wantTypes.has(entry.type)) {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+      snap = eventBuf.read(args);
+    }
+    snap.generator = H.slug() || '';
+    snap.tabId = B.cid;
+    return snap;
+  }
+  async function generatorActionsForAgent(args) {
+    args = args || {};
+    bridgeCfg();
+    const op = String(args.op || 'list');
+    if (!H.skybridge) throw new Error('Skybridge action host is not available in this Weld build.');
+    if (op === 'list') {
+      const actions = typeof H.skybridge.listActions === 'function' ? await H.skybridge.listActions() : [];
+      return { ok: true, generator: H.slug() || '', actions };
+    }
+    if (op === 'call') {
+      const name = String(args.action || '').trim();
+      if (!name) throw new Error('action is required when op="call".');
+      const actions = typeof H.skybridge.listActions === 'function' ? await H.skybridge.listActions() : [];
+      const found = Array.isArray(actions) ? actions.find(a => a && a.name === name) : null;
+      if (!found) throw new Error('No registered generator action named "' + name + '" on ' + (H.slug() || 'this tab') + '.');
+      if (!found.readOnly && !B.cfg.allowPageControl && !B.cfg.allowSample) {
+        throw new Error('Generator action "' + name + '" is not marked readOnly. Enable "Let agents control the webpage" or "Let agents run samples" in Weld, Dev tab, Agent bridge.');
+      }
+      return H.skybridge.callAction(name, (args.args && typeof args.args === 'object' && !Array.isArray(args.args)) ? args.args : {});
+    }
+    if (op === 'publish_bus') {
+      if (!B.cfg.allowPageControl) {
+        throw new Error('Publishing bus envelopes requires "Let agents control the webpage" enabled in Weld, Dev tab, Agent bridge.');
+      }
+      const channel = String(args.channel || '').trim();
+      if (!channel) throw new Error('channel is required when op="publish_bus".');
+      return H.skybridge.publishBus(channel, args.message);
+    }
+    throw new Error('Unsupported weld_generator_actions op: ' + op);
   }
   function pageApi(method, args) {
     if (!H.page || typeof H.page[method] !== 'function') throw new Error('Page control helper "' + method + '" is not available in this Weld build.');
@@ -30226,6 +30713,7 @@
     if (pendingCount() >= 20) throw new Error('Too many proposals are waiting for the user. Wait for them to review some.');
     const p = D.makeProposal({ id: 'p' + (++S.seq), pane, current, new_text: args.new_text, edits: args.edits, note: args.note, agent: args._agent });
     p.slug = H.slug(); S.proposals.unshift(p);
+    recordTabEvent('proposal_resolved', { id: p.id, status: 'pending', pane: p.pane, slug: p.slug, agent: p.agent || '' });
     H.toast((p.agent || 'An agent') + ' proposed a change to the ' + (pane === 'html' ? 'HTML' : 'lists') + ' panel. Review it in Weld, Dev tab.', 7000); draw();
     const out = { id: p.id, status: 'pending', message: 'Queued. The user must review and accept it in Weld; check weld_proposal_status for the outcome.' };
     if (args.verify || args.after_edit_verify || args.afterEditVerify) {
@@ -30244,10 +30732,19 @@
     const cur = p.pane === 'html' ? live.html : live.dsl;
     if (D.proposalState(p, cur) === 'stale') return notice('The editor changed after this was proposed, so it cannot be applied safely. Reject it and ask the agent again.');
     if (!window.confirm('Apply this change to the ' + (p.pane === 'html' ? 'HTML' : 'lists') + ' panel?\n\nCtrl+Z undoes it, and you still press Save in Perchance.')) return;
-    if (H.applyPane(p.pane, p.after)) { p.status = 'applied'; S.view = null; notice('Applied. Review it, then Save.'); } else notice('Could not write to the editor.');
+    if (H.applyPane(p.pane, p.after)) {
+      p.status = 'applied'; S.view = null;
+      recordTabEvent('proposal_resolved', { id: p.id, status: 'applied', pane: p.pane, slug: p.slug, agent: p.agent || '' });
+      notice('Applied. Review it, then Save.');
+    } else notice('Could not write to the editor.');
     draw();
   }
-  function rejectProposal(p) { p.status = 'rejected'; if (S.view && S.view.id === p.id) S.view = null; draw(); }
+  function rejectProposal(p) {
+    p.status = 'rejected';
+    recordTabEvent('proposal_resolved', { id: p.id, status: 'rejected', pane: p.pane, slug: p.slug, agent: p.agent || '' });
+    if (S.view && S.view.id === p.id) S.view = null;
+    draw();
+  }
 
   // ------------------------------------------------------ GitHub agent hand-off
   function repoPaths() { const slug = H.slug(), r = H.gh.resolve(slug); return { slug, cfg: r.cfg, files: D.folderPaths(slug, { dslPath: r.cfg.dslPath, htmlPath: r.cfg.htmlPath }), r }; }
@@ -30637,6 +31134,7 @@
   setTimeout(boot, 1200);
   window.weldDev = {
     render, boot, state: { F, B, S }, exec, tick, startBridge, stopBridge, downloadProject,
+    events: eventBuf, recordEvent: recordTabEvent,
     // test hooks
     _folder: { connectWith(handle) { F.handle = handle; F.name = handle.name || 'folder'; F.perm = 'granted'; F.supported = true; F.bootDone = true; folderCfg(); return kvSet('handle', handle); } }
   };
@@ -36590,6 +37088,16 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
   // -> { ok:true } | { ok:false, reason }. Channels without a rule are not judged here (relayed as before).
   function validateEnvelope(channel, m, now) {
     now = now == null ? Date.now() : now;
+    if (channel === 'weld:events' || channel === 'weld:actions') {
+      if (!isObj(m)) return { ok: false, reason: 'not-an-object' };
+      if (serializedLength(m) > BUS_MAX_CHARS) return { ok: false, reason: 'too-large' };
+      if (!str(m.generator, 64) || !GEN_RE.test(m.generator)) return { ok: false, reason: 'bad-generator' };
+      const kind = channel === 'weld:events' ? (m.event || m.type) : (m.action || m.type);
+      if (!str(kind, 64)) return { ok: false, reason: channel === 'weld:events' ? 'bad-event' : 'bad-action' };
+      if (m.at !== undefined && num(m.at) === null) return { ok: false, reason: 'bad-time' };
+      if (secretScan(m).length > 0) return { ok: false, reason: 'secret-shaped' };
+      return { ok: true, known: true };
+    }
     if (channel !== 'dad:genvault' && channel !== 'dad-chat:presence') return { ok: true, known: false };
     if (!isObj(m)) return { ok: false, reason: 'not-an-object' };
     if (serializedLength(m) > BUS_MAX_CHARS) return { ok: false, reason: 'too-large' };
@@ -36607,6 +37115,20 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     if (typeof m.gen !== 'string' || m.gen.length > 64) return { ok: false, reason: 'bad-gen' };
     if (num(m.at) === null || Math.abs(now - m.at) > PRESENCE_SKEW_MS) return { ok: false, reason: 'bad-time' };
     return { ok: true, known: true };
+  }
+  // Build a 27-weld-bus-envelope.json envelope ({ channel, message: { generator, ... } }) and validate it.
+  function buildBusEnvelope(channel, generator, payload, now) {
+    const ch = String(channel || '').trim();
+    const gen = String(generator || '').trim().toLowerCase();
+    if (!ch || ch.length > 64) return { ok: false, reason: 'bad-channel' };
+    if (!gen || !GEN_RE.test(gen)) return { ok: false, reason: 'bad-generator' };
+    if (payload !== undefined && !isObj(payload)) return { ok: false, reason: 'not-an-object' };
+    const msg = Object.assign({}, payload || {}, { generator: gen });
+    if (serializedLength(msg) > BUS_MAX_CHARS) return { ok: false, reason: 'too-large' };
+    if (secretScan(msg).length > 0) return { ok: false, reason: 'secret-shaped' };
+    const v = validateEnvelope(ch, msg, now);
+    if (!v.ok) return v;
+    return { ok: true, envelope: { channel: ch, message: msg } };
   }
   // Counts live tabs per generator tag from validated presence beats. Observes only; never publishes or synthesizes.
   function presenceTracker() {
@@ -36820,7 +37342,7 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
   }
 
   return { GEN_RE, MAX_VALUE_BYTES, MAX_CHAT_COPIES, parseKey, inScope, snapshotShape, missingFields, indexRefs, chatSummary, secretScan,
-    inspect, buildInventory, fmtBytes, fmtDate, exportRecord, exportBundle, isVaultUpdate, validateEnvelope, presenceTracker, checkStoreWrite, hash8, backupTarget, entryFor, planImport, findDuplicates, duplicateReport, refToKey, canonical,
+    inspect, buildInventory, fmtBytes, fmtDate, exportRecord, exportBundle, isVaultUpdate, validateEnvelope, buildBusEnvelope, presenceTracker, checkStoreWrite, hash8, backupTarget, entryFor, planImport, findDuplicates, duplicateReport, refToKey, canonical,
     crc32, zip, workingCopyName };
 });
 
@@ -37472,7 +37994,10 @@ Output the applicable systems as pasteable functions/snippets with the tunable c
     return RP.status();
   }
   async function repoBoot() {
-    RP.onChange(() => { try { if (typeof H.refreshTab === 'function') H.refreshTab(); } catch (e) {} });
+    RP.onChange(() => {
+      try { if (typeof H.refreshTab === 'function') H.refreshTab(); } catch (e) {}
+      try { if (H.events && typeof H.events.emit === 'function') H.events.emit('repo_sync_status', RP.status()); } catch (e) {}
+    });
     if (RP.configured()) { await RP.load(); if (RP.ready()) await repoMigrate(); }
     if (!repoTimer) repoTimer = setInterval(() => { if ((typeof document === 'undefined' || !document.hidden) && RP.configured()) RP.load().catch(() => {}); }, 60000); if (repoTimer && typeof repoTimer.unref === 'function') repoTimer.unref();   // pick up another computer's saves
     try { window.addEventListener('focus', () => { if (RP.configured()) RP.load().catch(() => {}); }); } catch (e) {}
@@ -38061,9 +38586,24 @@ for rec in m['files']:
   else root.WeldBridgeExtras = factory();
 })(typeof window === 'object' ? window : globalThis, function () {
   'use strict';
-  const LIMITS = Object.freeze({ downloadChars: 5 * 1024 * 1024, clipboardChars: 1024 * 1024, notifyChars: 200, tokenInputChars: 2 * 1024 * 1024, filename: 120 });
+  const LIMITS = Object.freeze({
+    downloadChars: 5 * 1024 * 1024,
+    clipboardChars: 1024 * 1024,
+    notifyChars: 200,
+    tokenInputChars: 2 * 1024 * 1024,
+    filename: 120,
+    actionName: 64,
+    actionDesc: 300,
+    actionMaxPerGen: 32,
+    actionPayloadChars: 32768,
+    emitName: 64,
+    emitPayloadChars: 16384
+  });
   const MIMES = Object.freeze({ txt: 'text/plain', md: 'text/markdown', json: 'application/json', csv: 'text/csv', html: 'text/html', htm: 'text/html', xml: 'text/xml', css: 'text/css', js: 'text/javascript', pjs: 'text/plain', log: 'text/plain' });
   const BLOCKED_EXT = /\.(exe|bat|cmd|com|msi|scr|ps1|vbs|jar|app|dmg|sh|pkg|apk|lnk|reg|dll)$/i;
+  const ACTION_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+  const EMIT_NAME_RE = /^[a-z][a-z0-9_:.-]{0,63}$/;
+  const SECRET_KEY_RE = /token|secret|apikey|api_key|ghToken|bridge|password|credential|sb:perm/i;
   const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
   // Strip paths, control characters and trailing dots; keep it short. Always returns a usable name.
@@ -38121,7 +38661,79 @@ for rec in m['files']:
     const words = (text.trim().match(/\S+/g) || []).length;
     return { ok: true, value: { tokens: Math.ceil(text.length / 3), chars: text.length, words, method: 'estimate-chars-div-3' } };
   }
-  return { LIMITS, MIMES, sanitizeFilename, checkDownload, checkClipboard, checkNotify, rateLimiter, estimateTokens };
+
+  function scrubBridgePayload(val, depth) {
+    depth = depth || 0;
+    if (val === null || val === undefined) return val;
+    const t = typeof val;
+    if (t === 'boolean') return val;
+    if (t === 'number') return Number.isFinite(val) ? val : null;
+    if (t === 'string') return val.length > LIMITS.actionPayloadChars ? val.slice(0, LIMITS.actionPayloadChars) : val;
+    if (t === 'function' || t === 'symbol') return undefined;
+    if (depth > 5) return '[MaxDepth]';
+    if (Array.isArray(val)) return val.slice(0, 100).map(x => scrubBridgePayload(x, depth + 1));
+    if (t === 'object') {
+      const out = {}, keys = Object.keys(val).slice(0, 80);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (SECRET_KEY_RE.test(k)) out[k] = '[REDACTED]';
+        else {
+          const v = scrubBridgePayload(val[k], depth + 1);
+          if (v !== undefined) out[k] = v;
+        }
+      }
+      return out;
+    }
+    return String(val);
+  }
+
+  function checkActionSpec(p) {
+    if (!isObj(p)) return { ok: false, reason: 'bad-action-spec' };
+    const name = String(p.name || '').trim();
+    if (!ACTION_NAME_RE.test(name)) return { ok: false, reason: 'bad-action-name' };
+    const description = String(p.description == null ? '' : p.description).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.actionDesc);
+    const rawSchema = isObj(p.inputSchema) ? p.inputSchema : null;
+    const props = rawSchema && isObj(rawSchema.properties) ? scrubBridgePayload(rawSchema.properties, 0) : {};
+    const req = rawSchema && Array.isArray(rawSchema.required) ? rawSchema.required.filter(x => typeof x === 'string' && x.length <= 64).slice(0, 32) : undefined;
+    const inputSchema = Object.assign({ type: 'object', properties: props }, req && req.length ? { required: req } : {});
+    return {
+      ok: true,
+      action: {
+        name,
+        description: description || ('Invoke generator action "' + name + '".'),
+        readOnly: !!p.readOnly,
+        inputSchema
+      }
+    };
+  }
+
+  function checkActionCall(p) {
+    if (!isObj(p)) return { ok: false, reason: 'bad-request' };
+    const action = String(p.action || p.name || '').trim();
+    if (!ACTION_NAME_RE.test(action)) return { ok: false, reason: 'bad-action-name' };
+    const rawArgs = p.args === undefined ? {} : p.args;
+    if (!isObj(rawArgs)) return { ok: false, reason: 'args-must-be-object' };
+    let rawLen = 0;
+    try { rawLen = JSON.stringify(rawArgs).length; } catch (e) { return { ok: false, reason: 'bad-json' }; }
+    if (rawLen > LIMITS.actionPayloadChars) return { ok: false, reason: 'too-large' };
+    return { ok: true, action, args: scrubBridgePayload(rawArgs, 0) };
+  }
+
+  function checkEmitEvent(p) {
+    if (!isObj(p)) return { ok: false, reason: 'bad-request' };
+    const event = String(p.event || p.name || '').trim();
+    if (!EMIT_NAME_RE.test(event)) return { ok: false, reason: 'bad-event-name' };
+    const rawData = p.data === undefined ? null : p.data;
+    let rawLen = 0;
+    try { rawLen = JSON.stringify(rawData).length; } catch (e) { return { ok: false, reason: 'bad-json' }; }
+    if (rawLen > LIMITS.emitPayloadChars) return { ok: false, reason: 'too-large' };
+    return { ok: true, event, data: scrubBridgePayload(rawData, 0) };
+  }
+
+  return {
+    LIMITS, MIMES, sanitizeFilename, checkDownload, checkClipboard, checkNotify, rateLimiter, estimateTokens,
+    scrubBridgePayload, checkActionSpec, checkActionCall, checkEmitEvent
+  };
 });
 /* END GENERATED EXTRAS */
 
@@ -38245,7 +38857,203 @@ for rec in m['files']:
     });
   }
 
-  return { VERSION, TOOLS, TOOL_NAMES, isToolName, DEFAULT_AGENTS, agentToolList, normalizeAgent, validateAgent, mergeAgents, agentPrompt, runAgent, clampRounds, slug };
+  // ---------------------------------------- read-only automatic diagnostic hooks
+  // Opt-in post-save and on-error diagnostic hooks. Never mutates generator panels:
+  // 'findings-diff' runs deterministic static + syntax verification (zero LLM tokens);
+  // 'agent' runs a read-only agent (default 'bug-hunt', capped to <= 3 lookup rounds,
+  // rate-limited by cooldownMs, with automatic fallback to 'findings-diff' during cooldown
+  // or when no keyed/local AI model is configured).
+  const DEFAULT_HOOK_CONFIG = Object.freeze({
+    onSave: false,
+    onError: false,
+    mode: 'findings-diff',
+    agentId: 'bug-hunt',
+    cooldownMs: 60000,
+    maxAutoRounds: 2,
+    minSeverity: 'warn'
+  });
+
+  function normalizeHookConfig(cfg) {
+    const src = (cfg && typeof cfg === 'object') ? cfg : {};
+    const cd = Math.round(Number(src.cooldownMs));
+    const mr = Math.round(Number(src.maxAutoRounds));
+    return {
+      onSave: !!src.onSave,
+      onError: !!src.onError,
+      mode: src.mode === 'agent' ? 'agent' : 'findings-diff',
+      agentId: slug(src.agentId || 'bug-hunt'),
+      cooldownMs: Number.isFinite(cd) ? Math.max(5000, Math.min(600000, cd)) : DEFAULT_HOOK_CONFIG.cooldownMs,
+      maxAutoRounds: Number.isFinite(mr) ? Math.max(1, Math.min(3, mr)) : DEFAULT_HOOK_CONFIG.maxAutoRounds,
+      minSeverity: (src.minSeverity === 'error' || src.minSeverity === 'info') ? src.minSeverity : 'warn'
+    };
+  }
+
+  function hashTextQuick(t) {
+    const s = str(t);
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  }
+
+  function createHookController(opts) {
+    opts = opts || {};
+    const getConfig = typeof opts.getConfig === 'function' ? opts.getConfig : () => DEFAULT_HOOK_CONFIG;
+    const getSource = typeof opts.getSource === 'function' ? opts.getSource : () => null;
+    const getAgents = typeof opts.getAgents === 'function' ? opts.getAgents : () => DEFAULT_AGENTS;
+    const aiReady = typeof opts.aiReady === 'function' ? opts.aiReady : () => false;
+    const ask = typeof opts.ask === 'function' ? opts.ask : null;
+    const onDiagnostic = typeof opts.onDiagnostic === 'function' ? opts.onDiagnostic : null;
+    const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+
+    let lastSourceSnap = null;
+    let lastSig = '';
+    let lastSigAt = 0;
+    let lastAgentAt = 0;
+    let busy = false;
+    let seq = 0;
+    const history = [];
+
+    function snapshotSource(s) {
+      if (!s || s.dsl == null) return null;
+      return { name: str(s.name), dsl: str(s.dsl), html: s.html == null ? null : str(s.html), deps: s.deps || null };
+    }
+
+    async function handleEvent(ev) {
+      if (!ev || typeof ev !== 'object') return { skipped: true, reason: 'bad-event' };
+      const cfg = normalizeHookConfig(getConfig());
+      const type = str(ev.type);
+      if (type === 'save_completed') {
+        if (!cfg.onSave) return { skipped: true, reason: 'disabled' };
+      } else if (type === 'compile_or_runtime_error') {
+        if (!cfg.onError) return { skipped: true, reason: 'disabled' };
+      } else {
+        return { skipped: true, reason: 'unwatched-event' };
+      }
+
+      const rawSrc = getSource();
+      const cur = snapshotSource(rawSrc);
+      if (!cur) return { skipped: true, reason: 'no-source' };
+      if (!Dev || typeof Dev.verifyGeneratorState !== 'function') return { skipped: true, reason: 'no-verifier' };
+
+      const ts = Number(ev.ts) || nowFn();
+      const errData = (ev.data && typeof ev.data === 'object') ? ev.data : {};
+      const errText = type === 'compile_or_runtime_error' ? str(errData.text).slice(0, 400) : '';
+      const srcHash = hashTextQuick(cur.dsl) + ':' + hashTextQuick(cur.html || '');
+      const sig = type + ':' + cur.name + ':' + srcHash + ':' + hashTextQuick(errText);
+      if (sig === lastSig && ts - lastSigAt < 5000) {
+        return { skipped: true, reason: 'duplicate' };
+      }
+      lastSig = sig;
+      lastSigAt = ts;
+
+      const consoleEntry = type === 'compile_or_runtime_error' && errText
+        ? [{ t: ts, level: str(errData.level || 'error'), text: errText }]
+        : [];
+      const isPreviewErr = errData.target === 'preview';
+      const verification = Dev.verifyGeneratorState(cur, {
+        beforeSource: lastSourceSnap,
+        min_severity: cfg.minSeverity,
+        consoleAvailable: type === 'compile_or_runtime_error',
+        previewConsole: isPreviewErr ? consoleEntry : [],
+        topConsole: !isPreviewErr ? consoleEntry : []
+      });
+      lastSourceSnap = cur;
+
+      let modeUsed = 'findings-diff';
+      let agentId = null;
+      let agentReply = '';
+      let agentSteps = [];
+      let agentSkippedReason = '';
+
+      if (cfg.mode === 'agent') {
+        const agents = mergeAgents(getAgents());
+        const picked = agents.find(a => a.id === cfg.agentId) || agents.find(a => a.id === 'bug-hunt') || agents[0];
+        if (!picked) {
+          agentSkippedReason = 'no-agent';
+        } else if (!aiReady() || !ask) {
+          agentSkippedReason = 'no-own-model';
+        } else if (busy) {
+          agentSkippedReason = 'busy';
+        } else if (lastAgentAt > 0 && ts - lastAgentAt < cfg.cooldownMs) {
+          agentSkippedReason = 'cooldown';
+        } else {
+          busy = true;
+          lastAgentAt = ts;
+          try {
+            const boundedAgent = Object.assign({}, picked, { maxRounds: Math.min(picked.maxRounds, cfg.maxAutoRounds) });
+            const extra = type === 'compile_or_runtime_error' && errText
+              ? 'Triggered automatically by runtime/compile error (' + (isPreviewErr ? 'preview' : 'top') + '): ' + errText
+              : 'Triggered automatically after generator save. Focus on any newly introduced defects or broken references.';
+            const res = await runAgent(boundedAgent, {
+              ask,
+              toolbox: Dev.makeToolbox(() => cur),
+              input: extra
+            });
+            modeUsed = 'agent';
+            agentId = boundedAgent.id;
+            agentReply = str(res && res.reply).slice(0, 4000);
+            agentSteps = Array.isArray(res && res.steps) ? res.steps.slice(0, 8) : [];
+          } catch (e) {
+            agentSkippedReason = 'error: ' + str((e && e.message) || e).slice(0, 200);
+          } finally {
+            busy = false;
+          }
+        }
+      }
+
+      const fd = verification.findingsDelta;
+      const delta = fd
+        ? { addedCount: fd.introducedCount, resolvedCount: fd.resolvedCount, added: fd.introduced.slice(0, 10) }
+        : null;
+      const fCounts = verification.counts || { error: 0, warn: 0, info: 0 };
+      const sgCounts = (verification.syntaxGuards && verification.syntaxGuards.counts) || { error: 0, warn: 0 };
+      const summaryParts = [];
+      summaryParts.push((verification.ok ? 'OK' : 'Issues detected') + ' (' + fCounts.error + ' error, ' + fCounts.warn + ' warn, ' + sgCounts.error + ' syntax guard error)');
+      if (delta) summaryParts.push('delta +' + delta.addedCount + ' / -' + delta.resolvedCount);
+      if (errText) summaryParts.push('runtime: ' + errText.slice(0, 140));
+
+      const record = {
+        id: 'diag-' + (++seq),
+        trigger: type,
+        generator: cur.name || str(ev.generator),
+        ts,
+        modeConfigured: cfg.mode,
+        modeUsed,
+        ok: verification.ok,
+        hasBlockingErrors: verification.hasBlockingErrors,
+        summary: summaryParts.join(' · '),
+        counts: fCounts,
+        syntaxGuardCounts: sgCounts,
+        delta,
+        errorText: errText || undefined,
+        agentId,
+        agentReply: agentReply || undefined,
+        agentSteps: agentSteps.length ? agentSteps : undefined,
+        agentSkippedReason: agentSkippedReason || undefined
+      };
+      history.unshift(record);
+      if (history.length > 20) history.pop();
+      if (onDiagnostic) { try { onDiagnostic(record); } catch (e) {} }
+      return record;
+    }
+
+    return {
+      handleEvent,
+      primeBaseline(src) { const snap = snapshotSource(src || getSource()); if (snap) lastSourceSnap = snap; return !!snap; },
+      history() { return history.slice(); },
+      clearHistory() { history.length = 0; },
+      isBusy() { return busy; }
+    };
+  }
+
+  return {
+    VERSION, TOOLS, TOOL_NAMES, isToolName, DEFAULT_AGENTS,
+    DEFAULT_HOOK_CONFIG, normalizeHookConfig, createHookController,
+    agentToolList, normalizeAgent, validateAgent, mergeAgents, agentPrompt, runAgent, clampRounds, slug
+  };
 });
 
 /* Agents tab: pick a named agent and run it against the CURRENT generator. The agent uses
@@ -38256,19 +39064,49 @@ for rec in m['files']:
   if (window.top !== window) return;
   const A = window.WeldAgentCore, D = window.WeldDevCore, H = window.weldProjectHost;
   if (!A || !D || !H) return;
-  const E = H.el, AGENTS_KEY = 'agents';
+  const E = H.el, AGENTS_KEY = 'agents', HOOKS_KEY = 'agentHooks';
   const note = text => E('div', { class: 'wc-section-note', text });
   const LINE = '1px solid var(--wc-line,#555)';
   const fieldStyle = { width: '100%', boxSizing: 'border-box', border: LINE, borderRadius: '8px', padding: '9px', background: 'var(--wc-input,rgba(0,0,0,.18))', color: 'inherit', font: 'inherit' };
 
   // Module-level so the tab survives re-render (selection, transcript, a running job).
-  const S = { selectedId: null, input: '', run: null, editing: null };
+  const S = { selectedId: null, input: '', run: null, editing: null, hooksOpen: false };
   let mount = null;
 
   function storedAgents() { const v = H.get(AGENTS_KEY, []); return Array.isArray(v) ? v : []; }
   function allAgents() { return A.mergeAgents(storedAgents()); }
   function saveCustom(list) { return H.set(AGENTS_KEY, list); }
+  function hookCfg() { return A.normalizeHookConfig(H.get(HOOKS_KEY, A.DEFAULT_HOOK_CONFIG)); }
+  function saveHookCfg(cfg) { const next = A.normalizeHookConfig(cfg); H.set(HOOKS_KEY, next); return next; }
   function currentProject() { try { return (window.weldProject && window.weldProject.current && window.weldProject.current()) || null; } catch (e) { return null; } }
+  function currentHookSource() {
+    try {
+      const live = H.isEdit && H.isEdit() && typeof H.live === 'function' ? H.live() : null;
+      const proj = currentProject();
+      if (live && live.dsl != null) return { name: H.slug() || (proj && proj.name) || '', dsl: live.dsl, html: live.html, deps: (proj && proj.deps) || null };
+      return proj;
+    } catch (e) { return currentProject(); }
+  }
+
+  const hookCtrl = A.createHookController({
+    getConfig: hookCfg,
+    getSource: currentHookSource,
+    getAgents: storedAgents,
+    aiReady: () => !!(H.aiReady && H.aiReady()),
+    ask: (system, user) => H.aiAsk(system, user, { temperature: 0.2 }).promise,
+    onDiagnostic: rec => {
+      try { if (H.events && typeof H.events.emit === 'function') H.events.emit('agent_diagnostic', rec); } catch (e) {}
+      const active = activeParent();
+      if (active) render(active);
+    }
+  });
+  if (H.events && typeof H.events.subscribe === 'function') {
+    H.events.subscribe(ev => {
+      if (ev && (ev.type === 'save_completed' || ev.type === 'compile_or_runtime_error')) {
+        hookCtrl.handleEvent(ev).catch(() => {});
+      }
+    });
+  }
 
   function render(parent) {
     while (parent.firstChild) parent.removeChild(parent.firstChild);
@@ -38306,7 +39144,62 @@ for rec in m['files']:
     const selected = agents.find(a => a.id === S.selectedId) || null;
     if (S.editing) { wrap.appendChild(buildEditor(parent)); parent.appendChild(wrap); return; }
     if (selected) wrap.appendChild(buildRunner(parent, selected));
+    wrap.appendChild(buildHooksPanel(parent, agents));
     parent.appendChild(wrap);
+  }
+
+  function buildHooksPanel(parent, agents) {
+    const cfg = hookCfg();
+    const hist = hookCtrl.history();
+    const det = E('details', { id: 'wc-agent-hooks', style: { borderTop: LINE, marginTop: '16px', paddingTop: '12px' } });
+    if (S.hooksOpen || cfg.onSave || cfg.onError || hist.length) det.open = true;
+    det.addEventListener('toggle', () => { S.hooksOpen = !!det.open; });
+    det.appendChild(E('summary', { text: 'Automatic diagnostic hooks (read-only)' + (cfg.onSave || cfg.onError ? ' · active' : ''), style: { cursor: 'pointer', fontWeight: '600', fontSize: '14px' } }));
+    det.appendChild(note('Optional background checks after Save or runtime error. Read-only: never edits panels or saves automatically.'));
+
+    const onSaveCb = E('input', { type: 'checkbox', 'aria-label': 'Run diagnostic hook after Save' });
+    onSaveCb.checked = cfg.onSave;
+    onSaveCb.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { onSave: !!onSaveCb.checked })); render(parent); });
+
+    const onErrorCb = E('input', { type: 'checkbox', 'aria-label': 'Run diagnostic hook on runtime error' });
+    onErrorCb.checked = cfg.onError;
+    onErrorCb.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { onError: !!onErrorCb.checked })); render(parent); });
+
+    const row = E('div', { style: { display: 'flex', gap: '14px', flexWrap: 'wrap', marginTop: '8px' } }, [
+      E('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' } }, [onSaveCb, E('span', { text: 'Run after Save' })]),
+      E('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' } }, [onErrorCb, E('span', { text: 'Run on compile / runtime error' })])
+    ]);
+    det.appendChild(row);
+
+    const modeSel = E('select', { 'aria-label': 'Diagnostic hook mode', style: Object.assign({}, fieldStyle, { width: 'auto', maxWidth: '340px', marginTop: '8px' }) }, [
+      ['findings-diff', 'Findings & syntax diff (0 tokens, instant)'],
+      ['agent', 'Read-only agent (' + cfg.agentId + ', 60s cooldown)']
+    ].map(o => { const op = E('option', { value: o[0], text: o[1] }); if (o[0] === cfg.mode) op.selected = true; return op; }));
+    modeSel.value = cfg.mode;
+    modeSel.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { mode: modeSel.value })); render(parent); });
+
+    const agentSel = E('select', { 'aria-label': 'Diagnostic hook agent', style: Object.assign({}, fieldStyle, { width: 'auto', maxWidth: '220px', marginTop: '8px' }) },
+      agents.map(a => { const op = E('option', { value: a.id, text: a.glyph + ' ' + a.name }); if (a.id === cfg.agentId) op.selected = true; return op; }));
+    agentSel.value = cfg.agentId;
+    agentSel.addEventListener('change', () => { saveHookCfg(Object.assign({}, hookCfg(), { agentId: agentSel.value })); render(parent); });
+
+    det.appendChild(E('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } }, [modeSel, cfg.mode === 'agent' ? agentSel : null]));
+
+    if (hist.length) {
+      const list = E('div', { style: { marginTop: '10px' } });
+      hist.slice(0, 5).forEach(rec => {
+        const card = E('div', { style: { border: LINE, borderRadius: '7px', padding: '8px', marginTop: '6px', fontSize: '12px' } }, [
+          E('div', { style: { fontWeight: '600', color: rec.ok ? '#3fb950' : '#ff9e92' }, text: '[' + rec.trigger + '] ' + rec.summary }),
+          rec.agentReply ? E('div', { style: { whiteSpace: 'pre-wrap', marginTop: '4px', opacity: '.9' }, text: rec.agentReply }) : null,
+          rec.agentSkippedReason ? E('div', { style: { marginTop: '4px', opacity: '.7' }, text: 'Agent note: ' + rec.agentSkippedReason + ' (used findings diff)' }) : null
+        ]);
+        list.appendChild(card);
+      });
+      det.appendChild(list);
+    } else {
+      det.appendChild(note('No automatic diagnostic runs recorded in this tab yet.'));
+    }
+    return det;
   }
 
   function buildRunner(parent, agent) {
@@ -38478,7 +39371,7 @@ for rec in m['files']:
     return box;
   }
 
-  window.weldAgents = { render };
+  window.weldAgents = { render, hooks: { controller: hookCtrl, getConfig: hookCfg, setConfig: saveHookCfg } };
 })();
 /* END GENERATED AGENTS */
 

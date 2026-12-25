@@ -206,6 +206,16 @@
   // -> { ok:true } | { ok:false, reason }. Channels without a rule are not judged here (relayed as before).
   function validateEnvelope(channel, m, now) {
     now = now == null ? Date.now() : now;
+    if (channel === 'weld:events' || channel === 'weld:actions') {
+      if (!isObj(m)) return { ok: false, reason: 'not-an-object' };
+      if (serializedLength(m) > BUS_MAX_CHARS) return { ok: false, reason: 'too-large' };
+      if (!str(m.generator, 64) || !GEN_RE.test(m.generator)) return { ok: false, reason: 'bad-generator' };
+      const kind = channel === 'weld:events' ? (m.event || m.type) : (m.action || m.type);
+      if (!str(kind, 64)) return { ok: false, reason: channel === 'weld:events' ? 'bad-event' : 'bad-action' };
+      if (m.at !== undefined && num(m.at) === null) return { ok: false, reason: 'bad-time' };
+      if (secretScan(m).length > 0) return { ok: false, reason: 'secret-shaped' };
+      return { ok: true, known: true };
+    }
     if (channel !== 'dad:genvault' && channel !== 'dad-chat:presence') return { ok: true, known: false };
     if (!isObj(m)) return { ok: false, reason: 'not-an-object' };
     if (serializedLength(m) > BUS_MAX_CHARS) return { ok: false, reason: 'too-large' };
@@ -223,6 +233,20 @@
     if (typeof m.gen !== 'string' || m.gen.length > 64) return { ok: false, reason: 'bad-gen' };
     if (num(m.at) === null || Math.abs(now - m.at) > PRESENCE_SKEW_MS) return { ok: false, reason: 'bad-time' };
     return { ok: true, known: true };
+  }
+  // Build a 27-weld-bus-envelope.json envelope ({ channel, message: { generator, ... } }) and validate it.
+  function buildBusEnvelope(channel, generator, payload, now) {
+    const ch = String(channel || '').trim();
+    const gen = String(generator || '').trim().toLowerCase();
+    if (!ch || ch.length > 64) return { ok: false, reason: 'bad-channel' };
+    if (!gen || !GEN_RE.test(gen)) return { ok: false, reason: 'bad-generator' };
+    if (payload !== undefined && !isObj(payload)) return { ok: false, reason: 'not-an-object' };
+    const msg = Object.assign({}, payload || {}, { generator: gen });
+    if (serializedLength(msg) > BUS_MAX_CHARS) return { ok: false, reason: 'too-large' };
+    if (secretScan(msg).length > 0) return { ok: false, reason: 'secret-shaped' };
+    const v = validateEnvelope(ch, msg, now);
+    if (!v.ok) return v;
+    return { ok: true, envelope: { channel: ch, message: msg } };
   }
   // Counts live tabs per generator tag from validated presence beats. Observes only; never publishes or synthesizes.
   function presenceTracker() {
@@ -436,6 +460,6 @@
   }
 
   return { GEN_RE, MAX_VALUE_BYTES, MAX_CHAT_COPIES, parseKey, inScope, snapshotShape, missingFields, indexRefs, chatSummary, secretScan,
-    inspect, buildInventory, fmtBytes, fmtDate, exportRecord, exportBundle, isVaultUpdate, validateEnvelope, presenceTracker, checkStoreWrite, hash8, backupTarget, entryFor, planImport, findDuplicates, duplicateReport, refToKey, canonical,
+    inspect, buildInventory, fmtBytes, fmtDate, exportRecord, exportBundle, isVaultUpdate, validateEnvelope, buildBusEnvelope, presenceTracker, checkStoreWrite, hash8, backupTarget, entryFor, planImport, findDuplicates, duplicateReport, refToKey, canonical,
     crc32, zip, workingCopyName };
 });

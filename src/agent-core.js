@@ -117,5 +117,201 @@
     });
   }
 
-  return { VERSION, TOOLS, TOOL_NAMES, isToolName, DEFAULT_AGENTS, agentToolList, normalizeAgent, validateAgent, mergeAgents, agentPrompt, runAgent, clampRounds, slug };
+  // ---------------------------------------- read-only automatic diagnostic hooks
+  // Opt-in post-save and on-error diagnostic hooks. Never mutates generator panels:
+  // 'findings-diff' runs deterministic static + syntax verification (zero LLM tokens);
+  // 'agent' runs a read-only agent (default 'bug-hunt', capped to <= 3 lookup rounds,
+  // rate-limited by cooldownMs, with automatic fallback to 'findings-diff' during cooldown
+  // or when no keyed/local AI model is configured).
+  const DEFAULT_HOOK_CONFIG = Object.freeze({
+    onSave: false,
+    onError: false,
+    mode: 'findings-diff',
+    agentId: 'bug-hunt',
+    cooldownMs: 60000,
+    maxAutoRounds: 2,
+    minSeverity: 'warn'
+  });
+
+  function normalizeHookConfig(cfg) {
+    const src = (cfg && typeof cfg === 'object') ? cfg : {};
+    const cd = Math.round(Number(src.cooldownMs));
+    const mr = Math.round(Number(src.maxAutoRounds));
+    return {
+      onSave: !!src.onSave,
+      onError: !!src.onError,
+      mode: src.mode === 'agent' ? 'agent' : 'findings-diff',
+      agentId: slug(src.agentId || 'bug-hunt'),
+      cooldownMs: Number.isFinite(cd) ? Math.max(5000, Math.min(600000, cd)) : DEFAULT_HOOK_CONFIG.cooldownMs,
+      maxAutoRounds: Number.isFinite(mr) ? Math.max(1, Math.min(3, mr)) : DEFAULT_HOOK_CONFIG.maxAutoRounds,
+      minSeverity: (src.minSeverity === 'error' || src.minSeverity === 'info') ? src.minSeverity : 'warn'
+    };
+  }
+
+  function hashTextQuick(t) {
+    const s = str(t);
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  }
+
+  function createHookController(opts) {
+    opts = opts || {};
+    const getConfig = typeof opts.getConfig === 'function' ? opts.getConfig : () => DEFAULT_HOOK_CONFIG;
+    const getSource = typeof opts.getSource === 'function' ? opts.getSource : () => null;
+    const getAgents = typeof opts.getAgents === 'function' ? opts.getAgents : () => DEFAULT_AGENTS;
+    const aiReady = typeof opts.aiReady === 'function' ? opts.aiReady : () => false;
+    const ask = typeof opts.ask === 'function' ? opts.ask : null;
+    const onDiagnostic = typeof opts.onDiagnostic === 'function' ? opts.onDiagnostic : null;
+    const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+
+    let lastSourceSnap = null;
+    let lastSig = '';
+    let lastSigAt = 0;
+    let lastAgentAt = 0;
+    let busy = false;
+    let seq = 0;
+    const history = [];
+
+    function snapshotSource(s) {
+      if (!s || s.dsl == null) return null;
+      return { name: str(s.name), dsl: str(s.dsl), html: s.html == null ? null : str(s.html), deps: s.deps || null };
+    }
+
+    async function handleEvent(ev) {
+      if (!ev || typeof ev !== 'object') return { skipped: true, reason: 'bad-event' };
+      const cfg = normalizeHookConfig(getConfig());
+      const type = str(ev.type);
+      if (type === 'save_completed') {
+        if (!cfg.onSave) return { skipped: true, reason: 'disabled' };
+      } else if (type === 'compile_or_runtime_error') {
+        if (!cfg.onError) return { skipped: true, reason: 'disabled' };
+      } else {
+        return { skipped: true, reason: 'unwatched-event' };
+      }
+
+      const rawSrc = getSource();
+      const cur = snapshotSource(rawSrc);
+      if (!cur) return { skipped: true, reason: 'no-source' };
+      if (!Dev || typeof Dev.verifyGeneratorState !== 'function') return { skipped: true, reason: 'no-verifier' };
+
+      const ts = Number(ev.ts) || nowFn();
+      const errData = (ev.data && typeof ev.data === 'object') ? ev.data : {};
+      const errText = type === 'compile_or_runtime_error' ? str(errData.text).slice(0, 400) : '';
+      const srcHash = hashTextQuick(cur.dsl) + ':' + hashTextQuick(cur.html || '');
+      const sig = type + ':' + cur.name + ':' + srcHash + ':' + hashTextQuick(errText);
+      if (sig === lastSig && ts - lastSigAt < 5000) {
+        return { skipped: true, reason: 'duplicate' };
+      }
+      lastSig = sig;
+      lastSigAt = ts;
+
+      const consoleEntry = type === 'compile_or_runtime_error' && errText
+        ? [{ t: ts, level: str(errData.level || 'error'), text: errText }]
+        : [];
+      const isPreviewErr = errData.target === 'preview';
+      const verification = Dev.verifyGeneratorState(cur, {
+        beforeSource: lastSourceSnap,
+        min_severity: cfg.minSeverity,
+        consoleAvailable: type === 'compile_or_runtime_error',
+        previewConsole: isPreviewErr ? consoleEntry : [],
+        topConsole: !isPreviewErr ? consoleEntry : []
+      });
+      lastSourceSnap = cur;
+
+      let modeUsed = 'findings-diff';
+      let agentId = null;
+      let agentReply = '';
+      let agentSteps = [];
+      let agentSkippedReason = '';
+
+      if (cfg.mode === 'agent') {
+        const agents = mergeAgents(getAgents());
+        const picked = agents.find(a => a.id === cfg.agentId) || agents.find(a => a.id === 'bug-hunt') || agents[0];
+        if (!picked) {
+          agentSkippedReason = 'no-agent';
+        } else if (!aiReady() || !ask) {
+          agentSkippedReason = 'no-own-model';
+        } else if (busy) {
+          agentSkippedReason = 'busy';
+        } else if (lastAgentAt > 0 && ts - lastAgentAt < cfg.cooldownMs) {
+          agentSkippedReason = 'cooldown';
+        } else {
+          busy = true;
+          lastAgentAt = ts;
+          try {
+            const boundedAgent = Object.assign({}, picked, { maxRounds: Math.min(picked.maxRounds, cfg.maxAutoRounds) });
+            const extra = type === 'compile_or_runtime_error' && errText
+              ? 'Triggered automatically by runtime/compile error (' + (isPreviewErr ? 'preview' : 'top') + '): ' + errText
+              : 'Triggered automatically after generator save. Focus on any newly introduced defects or broken references.';
+            const res = await runAgent(boundedAgent, {
+              ask,
+              toolbox: Dev.makeToolbox(() => cur),
+              input: extra
+            });
+            modeUsed = 'agent';
+            agentId = boundedAgent.id;
+            agentReply = str(res && res.reply).slice(0, 4000);
+            agentSteps = Array.isArray(res && res.steps) ? res.steps.slice(0, 8) : [];
+          } catch (e) {
+            agentSkippedReason = 'error: ' + str((e && e.message) || e).slice(0, 200);
+          } finally {
+            busy = false;
+          }
+        }
+      }
+
+      const fd = verification.findingsDelta;
+      const delta = fd
+        ? { addedCount: fd.introducedCount, resolvedCount: fd.resolvedCount, added: fd.introduced.slice(0, 10) }
+        : null;
+      const fCounts = verification.counts || { error: 0, warn: 0, info: 0 };
+      const sgCounts = (verification.syntaxGuards && verification.syntaxGuards.counts) || { error: 0, warn: 0 };
+      const summaryParts = [];
+      summaryParts.push((verification.ok ? 'OK' : 'Issues detected') + ' (' + fCounts.error + ' error, ' + fCounts.warn + ' warn, ' + sgCounts.error + ' syntax guard error)');
+      if (delta) summaryParts.push('delta +' + delta.addedCount + ' / -' + delta.resolvedCount);
+      if (errText) summaryParts.push('runtime: ' + errText.slice(0, 140));
+
+      const record = {
+        id: 'diag-' + (++seq),
+        trigger: type,
+        generator: cur.name || str(ev.generator),
+        ts,
+        modeConfigured: cfg.mode,
+        modeUsed,
+        ok: verification.ok,
+        hasBlockingErrors: verification.hasBlockingErrors,
+        summary: summaryParts.join(' · '),
+        counts: fCounts,
+        syntaxGuardCounts: sgCounts,
+        delta,
+        errorText: errText || undefined,
+        agentId,
+        agentReply: agentReply || undefined,
+        agentSteps: agentSteps.length ? agentSteps : undefined,
+        agentSkippedReason: agentSkippedReason || undefined
+      };
+      history.unshift(record);
+      if (history.length > 20) history.pop();
+      if (onDiagnostic) { try { onDiagnostic(record); } catch (e) {} }
+      return record;
+    }
+
+    return {
+      handleEvent,
+      primeBaseline(src) { const snap = snapshotSource(src || getSource()); if (snap) lastSourceSnap = snap; return !!snap; },
+      history() { return history.slice(); },
+      clearHistory() { history.length = 0; },
+      isBusy() { return busy; }
+    };
+  }
+
+  return {
+    VERSION, TOOLS, TOOL_NAMES, isToolName, DEFAULT_AGENTS,
+    DEFAULT_HOOK_CONFIG, normalizeHookConfig, createHookController,
+    agentToolList, normalizeAgent, validateAgent, mergeAgents, agentPrompt, runAgent, clampRounds, slug
+  };
 });
