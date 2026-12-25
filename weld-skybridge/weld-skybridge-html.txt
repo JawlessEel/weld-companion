@@ -38,8 +38,8 @@ td code{font-size:12px;}
 
 <div id="page">
   <div class="hdr">
-    <div class="hdr-row"><h1>weld.skybridge</h1><span class="ver">v1.4.1</span></div>
-    <p class="lead">The bridge between a generator (sandboxed) and <strong>Weld Companion</strong> (a userscript running above the page). It lends a plugin two powers a sandbox cannot have on its own &mdash; storage that persists across every generator, and the user&rsquo;s own AI model &mdash; while never <em>requiring</em> the companion to be installed.</p>
+    <div class="hdr-row"><h1>weld.skybridge</h1><span class="ver">v1.5.0</span></div>
+    <p class="lead">The bridge between a generator (sandboxed) and <strong>Weld Companion</strong> (a userscript running above the page). It lends a plugin powers a sandbox cannot have on its own &mdash; storage that persists across every generator, the user&rsquo;s own AI model, cross-tab pub/sub, and structured automation actions &mdash; while never <em>requiring</em> the companion to be installed.</p>
     <p class="toc">on this page: <a href="#why">two contexts</a> &middot; <a href="#use">quick start</a> &middot; <a href="#api">api</a> &middot; <a href="#proto">protocol</a> &middot; <a href="#trust">trust</a> &middot; <a href="#fallback">fallback</a> &middot; <a href="#diag">diagnostics</a></p>
   </div>
 
@@ -49,8 +49,8 @@ td code{font-size:12px;}
 
   <h2 id="use">Quick start</h2>
   <p>Two steps: <strong>import</strong> the plugin in your generator, then <strong>trigger and use</strong> it from your HTML panel. Every privileged call returns a <em>result object</em> (or a value) and never throws, so you branch on data:</p>
-  <pre><code><span class="c-c">// 1) generator list editor</span>
-weldSkybridge = \{import:weld-skybridge-plugin\}
+  <pre><code><span class="c-c">// 1) generator list editor (or weld-skybridge-plugin for upstream v1.4.1)</span>
+weldSkybridge = \{import:weld-skybridge-jawless\}
 
 <span class="c-c">// 2) HTML panel &lt;script&gt;. An imported plugin's $output is NOT auto-invoked &mdash;</span>
 <span class="c-c">//    call it once to build window.weld.skybridge (idempotent, safe to repeat).</span>
@@ -78,7 +78,7 @@ sb.<span class="c-f">onConnect</span>(<span class="c-k">function</span> (info) \
     <tr><td><code>connected</code></td><td>Boolean. <code>true</code> once a companion has answered the handshake.</td></tr>
     <tr><td><code>protocol</code></td><td>The negotiated protocol integer (<code>0</code> when not connected).</td></tr>
     <tr><td><code>anchorVersion</code></td><td>The companion&rsquo;s reported semver, or <code>null</code>.</td></tr>
-    <tr><td><code>has(cap)</code></td><td>Does the linked companion advertise this capability? (<code>'storage'</code>, <code>'ai'</code>, <code>'bus'</code>, <code>'fetch'</code>, <code>'search'</code>, <code>'model'</code>). Honest: <code>false</code> when unlinked.</td></tr>
+    <tr><td><code>has(cap)</code></td><td>Does the linked companion advertise this capability? (<code>'storage'</code>, <code>'ai'</code>, <code>'bus'</code>, <code>'actions'</code>, <code>'fetch'</code>, <code>'search'</code>, <code>'model'</code>). Honest: <code>false</code> when unlinked.</td></tr>
     <tr><td><code>onConnect(fn)</code></td><td>Call <code>fn(info)</code> when a companion links (or immediately if already linked). Returns an unsubscribe function.</td></tr>
     <tr><td><code>request(cap, payload)</code></td><td>Low-level: send a capability request up. Resolves a result object <code>\{ ok, value \}</code> or <code>\{ ok:false, reason \}</code>.</td></tr>
     <tr><td><code>ai(prompt, opts?)</code></td><td>Run a completion on the user&rsquo;s own model. <code>opts</code>: <code>system</code>, <code>maxTokens</code>, <code>temperature</code>, <code>json</code> (request native structured output), <code>onChunk(text)</code> (stream tokens as they generate). Resolves <code>\{ ok, value \}</code>.</td></tr>
@@ -87,8 +87,11 @@ sb.<span class="c-f">onConnect</span>(<span class="c-k">function</span> (info) \
     <tr><td><code>storage.backend()</code></td><td><code>'companion'</code>, <code>'kv'</code>, <code>'persist'</code>, or <code>'memory'</code> &mdash; where storage is actually going right now (single picker; never drifts from get/set).</td></tr>
     <tr><td><code>bus.publish(channel, message)</code></td><td>Publish a message on a named channel. The companion relays it to other subscribed generators &mdash; in this tab and (over a shared <code>BroadcastChannel</code> on the apex origin) other tabs. Resolves a result object.</td></tr>
     <tr><td><code>bus.subscribe(channel, fn)</code></td><td>Receive messages others publish on <code>channel</code> (not your own). Returns an unsubscribe function. This is the cross-generator transport <code>weld.swarm</code> rides on; needs a companion advertising <code>'bus'</code>.</td></tr>
+    <tr><td><code>registerAction(spec, fn)</code></td><td>Register a structured automation action (<code>\{ name, description, readOnly, inputSchema \}</code>, up to 32 per generator) callable from Weld Companion (<code>weld_generator_actions</code>) and Chrome WebMCP (<code>navigator.modelContext</code>). Returns <code>\{ ok, name, unregister() \}</code>.</td></tr>
+    <tr><td><code>listActions()</code></td><td>Return the list of structured action specs registered by this generator.</td></tr>
+    <tr><td><code>emit(event, data?)</code></td><td>Emit a structured lifecycle or telemetry event up to Weld Companion&rsquo;s buffered event ring (<code>weld_watch_events</code> / <code>skybridge_event</code>), falling back to <code>bus.publish('weld:events', ...)</code> when needed.</td></tr>
     <tr><td><code>reconnect()</code></td><td>Re-send the handshake (e.g. if the companion mounts very late).</td></tr>
-    <tr><td><code>version</code> / <code>build</code></td><td>This plugin&rsquo;s semver (<code>'1.4.1'</code>) and its build stamp. The build stamp is the fastest way to confirm a re-save actually deployed.</td></tr>
+    <tr><td><code>version</code> / <code>build</code></td><td>This plugin&rsquo;s semver (<code>'1.5.0'</code>) and its build stamp. The build stamp is the fastest way to confirm a re-save actually deployed.</td></tr>
     <tr><td><code>diagnostics()</code></td><td>A live snapshot &mdash; build, connected, protocol, capabilities, the active storage backend, and a ring buffer of recent handshake events. The first thing to read when the bridge won&rsquo;t link.</td></tr>
     <tr><td><code>debug(on?)</code></td><td>Toggle verbose <code>\[skybridge\]</code> console logging (also enabled by adding <code>?sbdebug</code> to the URL). Returns the new state.</td></tr>
   </table>
@@ -134,6 +137,8 @@ anchor: here   \{ protoMin:<span class="c-n">1</span>, protoMax:<span class="c-n
   <p>The <a href="https://perchance.org/weld-skybridge-example">live test page</a> runs all of this for you &mdash; per-probe pass/fail, a copyable diagnostics report, and a storage/AI playground &mdash; on whichever path (companion-linked or fallback) you&rsquo;re actually on.</p>
 
   <h2>Changelog</h2>
+  <h3>1.5.0</h3>
+  <p>Added structured <strong>actions &amp; event telemetry</strong>: <code>registerAction(spec, fn)</code>, <code>listActions()</code>, and <code>emit(event, data)</code>, paired with the companion&rsquo;s <code>actions</code> capability (<code>action_call</code> / <code>action_reply</code>, automatic re-sync on reconnect, and <code>skybridge_event</code> ring-buffer forwarding for <code>weld_watch_events</code> and Chrome WebMCP).</p>
   <h3>1.4.1</h3>
   <p>Hardened the handshake against a <strong>capability race</strong>. An anchor advertises its presence with a broadcast <code>here</code> that carries no capabilities (it won&rsquo;t leak them to a <code>*</code> broadcast); the real list arrives only in the direct reply to the plugin&rsquo;s <code>hello</code>. If a broadcast probe beat that reply by a millisecond, the plugin would latch onto it and report <code>connected</code> with an empty capability set. Now a capability-less <code>here</code> is treated as presence-only &mdash; the plugin re-handshakes instead of latching, and upgrades its capabilities if a fuller <code>here</code> arrives after linking.</p>
   <h3>1.4.0</h3>
